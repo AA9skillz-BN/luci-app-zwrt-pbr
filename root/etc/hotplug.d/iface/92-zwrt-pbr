@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Re-apply ZWRT PBR routing tables when any non-LAN uplink changes state
+
+[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifdown" ] || [ "$ACTION" = "ifupdate" ] || exit 0
+[ "$INTERFACE" = "loopback" ] || [ "$INTERFACE" = "lan" ] && exit 0
+[ -x /usr/sbin/zwrt-pbr ] || exit 0
+
+/usr/sbin/zwrt-pbr apply >/dev/null 2>&1 &

@@ -1,0 +1,4 @@
+config global 'main'
+	option enabled '0'
+	option auto_flush_accel '1'
+	option default_on_fail 'fallback'

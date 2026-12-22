@@ -1,0 +1,13 @@
+{
+	"admin/network/zwrt-pbr": {
+		"title": "策略路由分流",
+		"order": 36,
+		"action": {
+			"type": "view",
+			"path": "zwrt-pbr/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-zwrt-pbr" ]
+		}
+	}
+}

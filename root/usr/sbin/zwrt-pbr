@@ -1,0 +1,303 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# zwrt-pbr —— Pure nftables fwmark + ip rule + dnsmasq nftset policy-based routing engine.
+# Automatically flushes flow offload / TurboACC tables on rule changes.
+
+set -u
+
+SR="${ZWRT_PBR_SYSROOT:-}"
+CFG_FILE="${SR}/etc/config/zwrt_pbr"
+NET_CFG="${SR}/etc/config/network"
+NFT_OUT="${SR}/tmp/zwrt-pbr.nft"
+DNSMASQ_OUT="${SR}/tmp/dnsmasq.d/95-zwrt-pbr.conf"
+UPLINKS_STATE="${SR}/tmp/zwrt-pbr-uplinks"
+RULE_PREF_BASE=20100
+
+mkdir -p "${SR}/tmp/dnsmasq.d" 2>/dev/null || true
+
+log() { logger -t zwrt-pbr "$*" 2>/dev/null || true; }
+
+read_global() {
+	ENABLED="0"
+	AUTO_FLUSH="1"
+	DEF_FAIL="fallback"
+	[ -f "$CFG_FILE" ] || return 0
+	local in_g=0 line k v
+	while IFS= read -r line; do
+		case "$line" in
+			"config global"*) in_g=1 ;;
+			"config "*) in_g=0 ;;
+			*)
+				[ "$in_g" = 1 ] || continue
+				set -- $line
+				[ "${1:-}" = "option" ] || continue
+				k="${2:-}"; v=$(echo "${3:-}" | tr -d "'\"")
+				case "$k" in
+					enabled) ENABLED="$v" ;;
+					auto_flush_accel) AUTO_FLUSH="$v" ;;
+					default_on_fail) [ -n "$v" ] && DEF_FAIL="$v" ;;
+				esac
+				;;
+		esac
+	done < "$CFG_FILE"
+}
+
+# Discover uplink interfaces into TSV: iface \t up(1|0) \t dev \t gw \t ip \t tid \t mark
+discover_uplinks() {
+	: > "$UPLINKS_STATE"
+	if [ -n "$SR" ] && [ -r "${SR}/tmp/mock-uplinks" ]; then
+		cp "${SR}/tmp/mock-uplinks" "$UPLINKS_STATE"
+		return 0
+	fi
+	local ifaces=""
+	if [ -f "$NET_CFG" ]; then
+		ifaces=$(awk '/^config interface/ {n=$3; gsub(/^["'\'']|["'\'']$/, "", n); if (n!="loopback" && n!="lan" && n!="wan6" && n!="") print n}' "$NET_CFG")
+	fi
+	local tid=101
+	for iface in $ifaces; do
+		local up=0 dev="" gw="" ip="" mark_hex
+		mark_hex=$(printf '0x%x' "$tid")
+		if [ -z "$SR" ] && command -v ubus >/dev/null 2>&1; then
+			local st
+			st=$(ubus call "network.interface.${iface}" status 2>/dev/null || true)
+			if [ -n "$st" ]; then
+				echo "$st" | grep -q '"up"[[:space:]]*:[[:space:]]*true' && up=1
+				dev=$(echo "$st" | sed -n 's/.*"l3_device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+				[ -n "$dev" ] || dev=$(echo "$st" | sed -n 's/.*"device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+				ip=$(echo "$st" | sed -n 's/.*"address"[[:space:]]*:[[:space:]]*"\([0-9.]*\)".*/\1/p' | head -n 1)
+				gw=$(echo "$st" | sed -n 's/.*"nexthop"[[:space:]]*:[[:space:]]*"\([0-9.]*\)".*/\1/p' | head -n 1)
+				[ "$gw" = "0.0.0.0" ] && gw=""
+			fi
+		fi
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$iface" "$up" "$dev" "$gw" "$ip" "$tid" "$mark_hex" >> "$UPLINKS_STATE"
+		tid=$(( tid + 1 ))
+		[ "$tid" -gt 116 ] && break
+	done
+}
+
+# List rules pipe-delimited sorted by priority (non-whitespace delimiter preserves empty fields):
+# prio|sec|enabled|target|on_fail|proto|src|dst|dport|domains
+list_rules() {
+	[ -f "$CFG_FILE" ] || return 0
+	awk '
+	function emit() {
+		if (in_r && sec != "" && target != "") {
+			printf "%05d|%s|%s|%s|%s|%s|%s|%s|%s|%s\n",
+				prio+0, sec, en, target, onf, proto, src, dst, dport, dom
+		}
+	}
+	function clean(s) { gsub(/^["'\'']|["'\'']$/, "", s); return s }
+	/^config rule/ {
+		emit()
+		in_r=1; sec=clean($3); prio=50; en="1"; target=""; onf="fallback"; proto="any"
+		src=""; dst=""; dport=""; dom=""
+		next
+	}
+	/^config / { emit(); in_r=0; next }
+	in_r && $1 == "option" {
+		k=$2; $1=""; $2=""; sub(/^[ \t]+/, ""); v=clean($0)
+		if (k=="priority") prio=v
+		else if (k=="enabled") en=v
+		else if (k=="target") target=v
+		else if (k=="on_fail") onf=v
+		else if (k=="proto") proto=v
+		else if (k=="src_addr") src=v
+		else if (k=="dst_addr") dst=v
+		else if (k=="dst_port") dport=v
+		else if (k=="domains") dom=v
+	}
+	END { emit() }
+	' "$CFG_FILE" | sort -k1,1n
+}
+
+flush_accel() {
+	if [ -n "$SR" ]; then
+		date +%s > "${SR}/tmp/zwrt-pbr-flushed"
+		return 0
+	fi
+	if command -v nft >/dev/null 2>&1; then
+		# Flush fw4 flowtable if present so existing offloaded flows pick up new PBR marks
+		if nft list flowtable inet fw4 ft >/dev/null 2>&1; then
+			nft flush flowtable inet fw4 ft >/dev/null 2>&1 || true
+		fi
+	fi
+	if [ -x /etc/init.d/turboacc ]; then
+		/etc/init.d/turboacc reload >/dev/null 2>&1 || true
+	fi
+	log "flushed flow offload acceleration tables after PBR update"
+}
+
+clear_ip_rules() {
+	[ -z "$SR" ] || return 0
+	command -v ip >/dev/null 2>&1 || return 0
+	local pref
+	for pref in $(ip -4 rule show | awk -F: '$1+0 >= 20100 && $1+0 <= 20199 {print $1}'); do
+		ip -4 rule del pref "$pref" 2>/dev/null || true
+	done
+	local tid=101
+	while [ "$tid" -le 116 ]; do
+		ip -4 route flush table "$tid" 2>/dev/null || true
+		tid=$(( tid + 1 ))
+	done
+}
+
+stop_pbr() {
+	clear_ip_rules
+	if [ -z "$SR" ] && command -v nft >/dev/null 2>&1; then
+		nft 'add table inet zwrt_pbr; delete table inet zwrt_pbr' >/dev/null 2>&1 || true
+	fi
+	local had_dns=0
+	[ -f "$DNSMASQ_OUT" ] && had_dns=1
+	rm -f "$NFT_OUT" "$DNSMASQ_OUT" 2>/dev/null || true
+	if [ -z "$SR" ] && [ "$had_dns" = "1" ] && [ -x /etc/init.d/dnsmasq ]; then
+		/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+	fi
+}
+
+apply_pbr() {
+	read_global
+	discover_uplinks
+	if [ "$ENABLED" != "1" ]; then
+		stop_pbr
+		return 0
+	fi
+
+	clear_ip_rules
+
+	# Build per-uplink routing tables & fwmark ip rules
+	local pref="$RULE_PREF_BASE"
+	while IFS='|' read -r iface up dev gw ip tid mark_hex; do
+		[ -n "$iface" ] || continue
+		if [ "$up" = "1" ] && [ -n "$dev" ] && [ -z "$SR" ] && command -v ip >/dev/null 2>&1; then
+			# Keep local LAN routes intact inside custom table
+			ip -4 route show scope link | while IFS= read -r rline; do
+				ip -4 route replace $rline table "$tid" 2>/dev/null || true
+			done
+			if [ -n "$gw" ]; then
+				ip -4 route replace default via "$gw" dev "$dev" table "$tid" 2>/dev/null || true
+			else
+				ip -4 route replace default dev "$dev" table "$tid" 2>/dev/null || true
+			fi
+			ip -4 rule add fwmark "${mark_hex}/0x0fff" lookup "$tid" pref "$pref" 2>/dev/null || true
+		fi
+		pref=$(( pref + 1 ))
+	done <<EOF
+$(tr '\t' '|' < "$UPLINKS_STATE")
+EOF
+
+	local set_defs=""
+	local preroute_rules=""
+	local dns_lines=""
+	local rule_cnt=0
+
+	while IFS='|' read -r prio sec en target onf proto src dst dport dom; do
+		[ -n "$sec" ] || continue
+		[ "$en" = "1" ] || continue
+
+		local u_line u_up u_mark
+		u_line=$(awk -F'\t' -v t="$target" '$1==t {print; exit}' "$UPLINKS_STATE")
+		u_up=$(printf '%s' "$u_line" | awk -F'\t' '{print $2}')
+		u_mark=$(printf '%s' "$u_line" | awk -F'\t' '{print $7}')
+		[ -n "$u_up" ] || u_up=0
+
+		local verdict=""
+		if [ "$u_up" = "1" ] && [ -n "$u_mark" ]; then
+			verdict="meta mark set ${u_mark} ct mark set meta mark counter return"
+		elif [ "$onf" = "strict" ]; then
+			verdict="counter drop"
+		else
+			# Target down and policy is fallback -> skip rule so traffic uses main default route
+			continue
+		fi
+
+		local cond=""
+		if [ -n "$src" ]; then
+			case "$src" in
+				*:*:*:*:*:*)
+					cond="${cond} ether saddr { $(echo "$src" | tr ' ' ',') }"
+					;;
+				*)
+					cond="${cond} ip saddr { $(echo "$src" | tr ' ' ',') }"
+					;;
+			esac
+		fi
+		if [ -n "$dst" ]; then
+			cond="${cond} ip daddr { $(echo "$dst" | tr ' ' ',') }"
+		fi
+		if [ -n "$dom" ]; then
+			local safe_sec
+			safe_sec=$(echo "$sec" | tr -cd 'A-Za-z0-9_')
+			set_defs="${set_defs}	set dom_${safe_sec} {
+		type ipv4_addr
+		flags timeout
+		timeout 1h
+	}
+"
+			cond="${cond} ip daddr @dom_${safe_sec}"
+			for d in $(echo "$dom" | tr ',' ' '); do
+				d=$(echo "$d" | tr -cd 'A-Za-z0-9.-')
+				[ -n "$d" ] && dns_lines="${dns_lines}nftset=/${d}/4#inet#zwrt_pbr#dom_${safe_sec}
+"
+			done
+		fi
+		if [ -n "$dport" ]; then
+			local pset
+			pset=$(echo "$dport" | tr ' ' ',')
+			if [ "$proto" = "udp" ]; then
+				cond="${cond} udp dport { ${pset} }"
+			elif [ "$proto" = "tcp" ]; then
+				cond="${cond} tcp dport { ${pset} }"
+			else
+				cond="${cond} meta l4proto { tcp, udp } th dport { ${pset} }"
+			fi
+		elif [ "$proto" = "tcp" ] || [ "$proto" = "udp" ]; then
+			cond="${cond} meta l4proto ${proto}"
+		fi
+
+		[ -n "$cond" ] || continue
+		rule_cnt=$(( rule_cnt + 1 ))
+		preroute_rules="${preroute_rules}		iifname \"br-lan\"${cond} ${verdict} comment \"pbr:${sec}\"
+"
+	done <<EOF
+$(list_rules)
+EOF
+
+	{
+		echo "table inet zwrt_pbr"
+		echo "delete table inet zwrt_pbr"
+		echo "table inet zwrt_pbr {"
+		printf '%s' "$set_defs"
+		echo "	chain prerouting {"
+		echo "		type filter hook prerouting priority mangle - 5; policy accept;"
+		echo "		ct state established,related ct mark != 0 meta mark set ct mark return"
+		echo "		ip daddr { 10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 } return"
+		printf '%s' "$preroute_rules"
+		echo "	}"
+		echo "}"
+	} > "$NFT_OUT"
+
+	if [ -n "$dns_lines" ]; then
+		printf '%s' "$dns_lines" > "$DNSMASQ_OUT"
+		[ -z "$SR" ] && [ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+	elif [ -f "$DNSMASQ_OUT" ]; then
+		rm -f "$DNSMASQ_OUT"
+		[ -z "$SR" ] && [ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+	fi
+
+	if [ -z "$SR" ] && command -v nft >/dev/null 2>&1; then
+		nft 'add table inet zwrt_pbr' >/dev/null 2>&1 || true
+		nft -f "$NFT_OUT" >/dev/null 2>&1 || log "nft apply failed"
+	fi
+
+	if [ "$AUTO_FLUSH" = "1" ] && [ "$rule_cnt" -gt 0 ]; then
+		flush_accel
+	fi
+}
+
+case "${1:-apply}" in
+	apply) apply_pbr ;;
+	stop) stop_pbr ;;
+	flush) flush_accel ;;
+	discover) discover_uplinks; cat "$UPLINKS_STATE" ;;
+	*) echo "Usage: $0 {apply|stop|flush|discover}" >&2; exit 2 ;;
+esac

@@ -1,0 +1,15 @@
+{
+	"luci-app-zwrt-pbr": {
+		"description": "Grant access to ZWRT Multi-Uplink Policy-Based Routing & Trace Diagnostics",
+		"read": {
+			"ubus": {
+				"luci.zwrt_pbr": [ "state", "trace" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.zwrt_pbr": [ "save_global", "save_rule", "delete_rule", "toggle_rule", "apply", "flush_accel" ]
+			}
+		}
+	}
+}
