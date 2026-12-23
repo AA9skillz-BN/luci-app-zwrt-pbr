@@ -152,21 +152,27 @@ function readNftCounters(enabled) {
 		return out;
 	let parsed = null;
 	try { parsed = json(raw); } catch (e) {}
-	if (!parsed || type(parsed.nftables) != 'array')
+	if (type(parsed) != 'object' || type(parsed.nftables) != 'array')
 		return out;
 	for (let entry in parsed.nftables) {
-		let rule = entry && entry.rule;
-		if (!rule || type(rule.comment) != 'string' || substr(rule.comment, 0, 4) != 'pbr:')
+		if (type(entry) != 'object')
+			continue;
+		let rule = entry.rule;
+		if (type(rule) != 'object' || type(rule.comment) != 'string' || substr(rule.comment, 0, 4) != 'pbr:')
 			continue;
 		let sec = substr(rule.comment, 4);
 		if (!length(sec) || type(rule.expr) != 'array')
 			continue;
 		for (let ex in rule.expr) {
-			if (ex && type(ex.counter) == 'object') {
+			if (type(ex) == 'object' && type(ex.counter) == 'object') {
 				if (!out[sec])
 					out[sec] = { packets: 0, bytes: 0 };
-				out[sec].packets += int(ex.counter.packets || 0);
-				out[sec].bytes += int(ex.counter.bytes || 0);
+				let pk = int(ex.counter.packets || 0);
+				let by = int(ex.counter.bytes || 0);
+				if (pk == pk && pk > 0)
+					out[sec].packets += pk;
+				if (by == by && by > 0)
+					out[sec].bytes += by;
 			}
 		}
 	}

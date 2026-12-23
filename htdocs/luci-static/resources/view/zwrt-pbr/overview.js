@@ -42,9 +42,18 @@ function fmtBytes(n) {
 	return Math.round(n) + ' B';
 }
 
-function truncateText(s, maxLen) {
+function truncateText(s, maxUnits) {
 	s = String(s || '');
-	return s.length > maxLen ? (s.slice(0, maxLen - 1) + '…') : s;
+	var used = 0;
+	var out = '';
+	for (var i = 0; i < s.length; i++) {
+		var w = s.charCodeAt(i) > 0x2e7f ? 1.85 : 1;
+		if (used + w > maxUnits)
+			return out ? (out + '…') : s.slice(0, 1);
+		out += s[i];
+		used += w;
+	}
+	return s;
 }
 
 function summarizeRuleMatch(r) {
@@ -324,14 +333,23 @@ function computeSankeyLayout(uplinks, rules, globalCfg, traceResult) {
 		}
 	}
 
+	var anyTraced = false;
 	for (var lk = 0; lk < links.length; lk++) {
-		var ln = links[lk];
+		if (links[lk].traced) {
+			anyTraced = true;
+			break;
+		}
+	}
+
+	for (var li2 = 0; li2 < links.length; li2++) {
+		var ln = links[li2];
 		var sn = leftById[ln.sourceId];
 		var tn = rightById[ln.targetId];
 		ln.x1 = sn ? (sn.x + sn.w) : 186;
 		ln.y1 = sn ? sn.cy : 100;
 		ln.x2 = tn ? tn.x : 574;
 		ln.y2 = tn ? tn.cy : 100;
+		ln.dimmed = anyTraced && !ln.traced;
 		if (ln.traced) {
 			if (sn) sn.traced = true;
 			if (tn) tn.traced = true;
@@ -374,8 +392,10 @@ function renderSankeySvg(layout) {
 		var lAria = ln.title + ' · ' + ln.sub + (ln.hitsPackets > 0 ? (' · 命中 ' + ln.hitsPackets + ' 次') : '');
 		leftSvg += '<g class="' + lCls + '" tabindex="0" role="button" data-nkind="left" data-nidx="' + li + '" data-sec="' + escHtml(ln.ruleSection) + '" aria-label="' + escHtml(lAria) + '">' +
 			'<rect class="zp-sk-box" x="' + ln.x + '" y="' + ln.y + '" width="' + ln.w + '" height="' + ln.h + '" rx="8"/>' +
-			'<text class="zp-sk-ntitle" x="' + (ln.x + 10) + '" y="' + (ln.y + 14.5) + '">' + escHtml(truncateText(ln.title, 18)) + '</text>' +
-			'<text class="zp-sk-nsub" x="' + (ln.x + 10) + '" y="' + (ln.y + 27) + '">' + escHtml(truncateText(ln.hitsPackets > 0 ? (ln.hitsPackets + ' 次命中 · ' + ln.sub) : ln.sub, 22)) + '</text>' +
+			'<svg x="' + ln.x + '" y="' + ln.y + '" width="' + ln.w + '" height="' + ln.h + '" overflow="hidden">' +
+			'<text class="zp-sk-ntitle" x="10" y="14.5">' + escHtml(truncateText(ln.title, 20)) + '</text>' +
+			'<text class="zp-sk-nsub" x="10" y="27">' + escHtml(truncateText(ln.hitsPackets > 0 ? (ln.hitsPackets + ' 次命中 · ' + ln.sub) : ln.sub, 24)) + '</text>' +
+			'</svg>' +
 			'</g>';
 	}
 
@@ -388,9 +408,11 @@ function renderSankeySvg(layout) {
 		var rAria = rn.title + ' · ' + (rn.state === 'up' ? '在线' : (rn.state === 'down' ? '离线' : rn.state)) + ' · ' + rSub;
 		rightSvg += '<g class="' + rCls + '" tabindex="0" role="button" data-nkind="right" data-nidx="' + ri + '" aria-label="' + escHtml(rAria) + '">' +
 			'<rect class="zp-sk-box" x="' + rn.x + '" y="' + rn.y + '" width="' + rn.w + '" height="' + rn.h + '" rx="8"/>' +
-			'<circle cx="' + (rn.x + 12) + '" cy="' + (rn.y + 12) + '" r="3.5" fill="' + dotColor + '"/>' +
-			'<text class="zp-sk-ntitle" x="' + (rn.x + 21) + '" y="' + (rn.y + 15) + '">' + escHtml(truncateText(rn.title, 15)) + '</text>' +
-			'<text class="zp-sk-nsub" x="' + (rn.x + 10) + '" y="' + (rn.y + 27) + '">' + escHtml(truncateText(rSub, 22)) + '</text>' +
+			'<svg x="' + rn.x + '" y="' + rn.y + '" width="' + rn.w + '" height="' + rn.h + '" overflow="hidden">' +
+			'<circle cx="12" cy="12" r="3.5" fill="' + dotColor + '"/>' +
+			'<text class="zp-sk-ntitle" x="21" y="15">' + escHtml(truncateText(rn.title, 18)) + '</text>' +
+			'<text class="zp-sk-nsub" x="10" y="27">' + escHtml(truncateText(rSub, 24)) + '</text>' +
+			'</svg>' +
 			'</g>';
 	}
 
@@ -429,6 +451,11 @@ return view.extend({
 		var sankeyHost = E('section', { 'class': 'zp-card zp-sankey-card' });
 		var ruleHost = E('section', { 'class': 'zp-rules' });
 		var traceOut = E('div', { 'class': 'zp-trace-res', 'hidden': 'hidden' }, '');
+
+		function clearTrace() {
+			lastTrace = null;
+			traceOut.hidden = true;
+		}
 
 		function reload() {
 			return callState().then(function(fresh) {
@@ -495,6 +522,7 @@ return view.extend({
 							return;
 						}
 						ui.hideModal();
+						clearTrace();
 						if (window.zwToast) window.zwToast('策略规则已生效并同步清理流表', 'ok');
 						reload();
 					});
@@ -534,6 +562,7 @@ return view.extend({
 		var flCb = E('input', { 'type': 'checkbox', 'checked': !(state.global && state.global.auto_flush_accel === false) ? 'checked' : null });
 		function saveGlob() {
 			callSaveGlobal(!!enCb.checked, !!flCb.checked, (state.global && state.global.default_on_fail) || 'fallback').then(function() {
+				clearTrace();
 				if (window.zwToast) window.zwToast(enCb.checked ? '策略路由引擎已启用' : '策略路由引擎已停用', 'ok');
 				reload();
 			});
@@ -742,9 +771,9 @@ return view.extend({
 						E('div', { 'class': 'zp-chips' }, chips.map(function(c) { return E('span', { 'class': 'zp-chip' }, c); }))
 					]),
 					E('div', { 'class': 'zp-acts' }, [
-						E('button', { 'type': 'button', 'class': 'btn', 'click': function() { callToggleRule(r.section, !r.enabled).then(reload); } }, r.enabled ? '停用' : '启用'),
+						E('button', { 'type': 'button', 'class': 'btn', 'click': function() { callToggleRule(r.section, !r.enabled).then(function() { clearTrace(); reload(); }); } }, r.enabled ? '停用' : '启用'),
 						E('button', { 'type': 'button', 'class': 'btn', 'click': function() { openRuleModal(r); } }, '编辑'),
-						E('button', { 'type': 'button', 'class': 'btn cbi-button-negative', 'click': function() { callDeleteRule(r.section).then(reload); } }, '删除')
+						E('button', { 'type': 'button', 'class': 'btn cbi-button-negative', 'click': function() { callDeleteRule(r.section).then(function() { clearTrace(); reload(); }); } }, '删除')
 					])
 				]));
 			});

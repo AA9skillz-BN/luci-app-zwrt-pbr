@@ -40,10 +40,13 @@ class ZwrtPbrTests(unittest.TestCase):
         self.assertIn("version: '1.1.0'", uc)
         self.assertIn("readNftCounters", uc)
         self.assertIn("hits_packets", uc)
+        self.assertIn("type(parsed) != 'object'", uc, "must guard primitive JSON from nft -j")
+        self.assertIn("pk == pk", uc, "must guard NaN counter values in ucode")
 
         ov_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-pbr/overview.js").read_text(encoding="utf-8")
-        for tok in ("?v=1.1.0", "computeSankeyLayout", "zp-sankey-card", "清除追踪高亮"):
+        for tok in ("?v=1.1.0", "computeSankeyLayout", "zp-sankey-card", "清除追踪高亮", 'overflow="hidden"'):
             self.assertIn(tok, ov_js)
+        self.assertIn("clearTrace()", ov_js, "rule/global mutations must clear stale lastTrace")
 
         if NODE:
             js = subprocess.run(
@@ -210,6 +213,14 @@ print(sprintf('%J\\n', {{ st, t1, t2, t3 }}));
             self.assertEqual(by_sec["r1"]["hits_bytes"], 3200)
             self.assertEqual(by_sec["r2"]["hits_packets"], 7)
             self.assertEqual(by_sec["r2"]["hits_bytes"], 420)
+            # Also verify malformed primitive JSON in mock-nft-json does not throw EXCEPTION_REFERENCE
+            (sr / "tmp/mock-nft-json").write_text("123", encoding="utf-8")
+            res_bad_json = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, ZWRT_PBR_SYSROOT=str(sr)))
+            self.assertEqual(res_bad_json.returncode, 0, res_bad_json.stderr + res_bad_json.stdout)
+            out_bad = json.loads(res_bad_json.stdout)
+            self.assertTrue(out_bad["st"]["ok"])
+            self.assertEqual(out_bad["st"]["rules"][0]["hits_packets"], 0)
+
             self.assertEqual(out["t1"]["action"], "route_via_target")
             self.assertEqual(out["t1"]["target"], "fm350")
             self.assertEqual(out["t2"]["action"], "drop_strict")
@@ -283,6 +294,13 @@ assert.ok(ovLink && ovLink.traced === true, 'Overflow node link must highlight w
 const layDef = mod.computeSankeyLayout(uplinks, rules, {{ enabled: true }}, {{ matched: false, action: 'default_route' }});
 const defLink = layDef.links.find(l => l.sourceId === '__default_src__');
 assert.strictEqual(defLink.traced, true);
+
+// 5. Important #3: Stale trace pointing to deleted/disabled rule must NOT dim all links
+const layStale = mod.computeSankeyLayout(uplinks, rules, {{ enabled: true }}, {{ matched: true, rule_section: 'r_deleted', action: 'route_via_target', target: 'wan' }});
+assert.ok(layStale.links.every(l => !l.dimmed), 'Stale unmatched trace must not dim all ribbons');
+
+// 6. Important #4: Nested SVG overflow clipping for long CJK names
+assert.ok(svgHtml.includes('overflow="hidden"'), 'Sankey node text must be clipped inside box bounds');
 
 console.log('PBR_SANKEY_OK');
 """
