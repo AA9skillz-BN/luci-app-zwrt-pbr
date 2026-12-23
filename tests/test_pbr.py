@@ -19,7 +19,7 @@ class ZwrtPbrTests(unittest.TestCase):
     def test_package_layout_contracts_and_syntax(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-pbr", makefile)
-        self.assertIn("PKG_VERSION:=1.0.0", makefile)
+        self.assertIn("PKG_VERSION:=1.1.0", makefile)
         self.assertIn("PKGARCH:=all", makefile)
         self.assertNotIn("$$f", makefile)
 
@@ -27,6 +27,8 @@ class ZwrtPbrTests(unittest.TestCase):
         clean_css = re.sub(r"/\*[\s\S]*?\*/", "", css)
         self.assertEqual(clean_css.count("{"), clean_css.count("}"))
         self.assertIn(':root[data-theme="dark"] .zp-card', css)
+        for tok in (".zp-sankey-card", ".zp-sankey-svg", ".zp-sk-link.is-traced", "prefers-reduced-motion", 'html[data-aurora-motion="off"]'):
+            self.assertIn(tok, css)
 
         for sh_rel in ("root/usr/sbin/zwrt-pbr", "root/etc/init.d/zwrt-pbr", "root/etc/hotplug.d/iface/92-zwrt-pbr"):
             res = subprocess.run(["sh", "-n", str(ROOT / sh_rel)], capture_output=True, text=True)
@@ -35,6 +37,13 @@ class ZwrtPbrTests(unittest.TestCase):
         uc = (ROOT / "root/usr/share/rpcd/ucode/zwrt-pbr.uc").read_text(encoding="utf-8")
         self.assertNotIn("(?:", uc)
         self.assertNotIn("/\\x00/", uc)
+        self.assertIn("version: '1.1.0'", uc)
+        self.assertIn("readNftCounters", uc)
+        self.assertIn("hits_packets", uc)
+
+        ov_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-pbr/overview.js").read_text(encoding="utf-8")
+        for tok in ("?v=1.1.0", "computeSankeyLayout", "zp-sankey-card", "清除追踪高亮"):
+            self.assertIn(tok, ov_js)
 
         if NODE:
             js = subprocess.run(
@@ -164,6 +173,16 @@ export function cursor() {
                 "usbwan\t0\tusb0\t\t\t103\t0x67\n",
                 encoding="utf-8",
             )
+            (sr / "tmp/mock-nft-json").write_text(
+                json.dumps({
+                    "nftables": [
+                        {"metainfo": {"version": "1.0.9"}},
+                        {"rule": {"family": "inet", "table": "zwrt_pbr", "chain": "prerouting", "comment": "pbr:r1", "expr": [{"counter": {"packets": 42, "bytes": 3200}}]}},
+                        {"rule": {"family": "inet", "table": "zwrt_pbr", "chain": "prerouting", "comment": "pbr:r2", "expr": [{"counter": {"packets": 7, "bytes": 420}}]}},
+                    ]
+                }),
+                encoding="utf-8",
+            )
             harness = root / "run.uc"
             harness.write_text(
                 f"""'use strict';
@@ -185,10 +204,91 @@ print(sprintf('%J\\n', {{ st, t1, t2, t3 }}));
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             out = json.loads(res.stdout)
             self.assertTrue(out["st"]["ok"])
+            self.assertEqual(out["st"]["version"], "1.1.0")
+            by_sec = {r["section"]: r for r in out["st"]["rules"]}
+            self.assertEqual(by_sec["r1"]["hits_packets"], 42)
+            self.assertEqual(by_sec["r1"]["hits_bytes"], 3200)
+            self.assertEqual(by_sec["r2"]["hits_packets"], 7)
+            self.assertEqual(by_sec["r2"]["hits_bytes"], 420)
             self.assertEqual(out["t1"]["action"], "route_via_target")
             self.assertEqual(out["t1"]["target"], "fm350")
             self.assertEqual(out["t2"]["action"], "drop_strict")
             self.assertFalse(out["t3"]["matched"])
+
+    @unittest.skipUnless(NODE, "node runtime required")
+    def test_sankey_layout_and_xss_in_node(self):
+        script = f"""
+const fs = require('fs');
+const assert = require('assert');
+const src = fs.readFileSync('{ROOT / "htdocs/luci-static/resources/view/zwrt-pbr/overview.js"}', 'utf8');
+const view = {{ extend: (o) => o }};
+const rpc = {{ declare: () => () => Promise.resolve({{}}) }};
+const ui = {{}};
+const mod = new Function('view', 'rpc', 'ui', src)(view, rpc, ui);
+
+assert.strictEqual(typeof mod.computeSankeyLayout, 'function');
+assert.strictEqual(typeof mod.renderSankeySvg, 'function');
+assert.strictEqual(typeof mod.escHtml, 'function');
+
+const uplinks = [
+	{{ iface: 'wan', up: true, device: 'eth1', table: 101, mark: '0x65' }},
+	{{ iface: 'fm350', up: true, device: 'eth2', table: 102, mark: '0x66' }},
+	{{ iface: 'usbwan', up: false, device: 'usb0', table: 103, mark: '0x67' }}
+];
+
+// 1. Live hit weighting + target / fallback / strict DROP + XSS
+const rules = [
+	{{ section: 'r1', name: '<img src=x onerror=alert(1)>', enabled: true, priority: 10, target: 'fm350', on_fail: 'fallback', proto: 'tcp', domains: 'github.com', hits_packets: 1000, hits_bytes: 60000 }},
+	{{ section: 'r2', name: 'Offline Fallback', enabled: true, priority: 20, target: 'usbwan', on_fail: 'fallback', proto: 'any', src_addr: '192.168.10.20', hits_packets: 5, hits_bytes: 300 }},
+	{{ section: 'r3', name: 'Strict Isolation', enabled: true, priority: 30, target: 'usbwan', on_fail: 'strict', proto: 'any', src_addr: '192.168.10.99', hits_packets: 50, hits_bytes: 3000 }}
+];
+const lay = mod.computeSankeyLayout(uplinks, rules, {{ enabled: true }}, {{ matched: true, rule_section: 'r1', action: 'route_via_target', target: 'fm350' }});
+assert.strictEqual(lay.weightMode, 'live');
+const l1 = lay.links.find(l => l.ruleSection === 'r1');
+const l2 = lay.links.find(l => l.ruleSection === 'r2');
+const l3 = lay.links.find(l => l.ruleSection === 'r3');
+assert.strictEqual(l1.kind, 'target');
+assert.strictEqual(l1.traced, true);
+assert.strictEqual(l2.kind, 'fallback');
+assert.strictEqual(l2.targetId, '__default_dst__');
+assert.strictEqual(l2.dimmed, true);
+assert.strictEqual(l3.kind, 'drop');
+assert.strictEqual(l3.targetId, '__drop_dst__');
+assert.ok(l1.width > l2.width, 'Higher hits should produce wider ribbon');
+assert.ok(lay.rightNodes.some(n => n.id === '__drop_dst__'));
+
+const svgHtml = mod.renderSankeySvg(lay);
+assert.ok(svgHtml.includes('<svg') && svgHtml.includes('zp-sk-link is-target is-traced'));
+assert.ok(!svgHtml.includes('<img src=x'), 'XSS must be escaped in Sankey SVG');
+assert.ok(svgHtml.includes('&lt;img'));
+assert.ok(!svgHtml.includes('NaN'));
+
+// 2. Preview mode (0 hits) & 0 rules empty layout
+const layZero = mod.computeSankeyLayout(uplinks, [], {{ enabled: false }}, null);
+assert.strictEqual(layZero.weightMode, 'preview');
+assert.strictEqual(layZero.leftNodes.length, 1);
+assert.ok(!mod.renderSankeySvg(layZero).includes('NaN'));
+
+// 3. Overflow >7 rules + Trace highlighting an overflowed rule (#9)
+const manyRules = [];
+for (let i = 1; i <= 10; i++) {{
+	manyRules.push({{ section: 'rm' + i, name: 'Rule ' + i, enabled: true, priority: i * 10, target: 'wan', on_fail: 'fallback', proto: 'any', src_addr: '192.168.10.' + i, hits_packets: 0, hits_bytes: 0 }});
+}}
+const layMany = mod.computeSankeyLayout(uplinks, manyRules, {{ enabled: true }}, {{ matched: true, rule_section: 'rm9', action: 'route_via_target', target: 'wan' }});
+assert.strictEqual(layMany.leftNodes.length, 9, '7 rules + 1 overflow + 1 default src');
+const ovLink = layMany.links.find(l => l.sourceId === '__overflow_src__');
+assert.ok(ovLink && ovLink.traced === true, 'Overflow node link must highlight when overflowed rule matches trace');
+
+// 4. Unmatched trace highlights default route
+const layDef = mod.computeSankeyLayout(uplinks, rules, {{ enabled: true }}, {{ matched: false, action: 'default_route' }});
+const defLink = layDef.links.find(l => l.sourceId === '__default_src__');
+assert.strictEqual(defLink.traced, true);
+
+console.log('PBR_SANKEY_OK');
+"""
+        res = subprocess.run([NODE, "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("PBR_SANKEY_OK", res.stdout)
 
 
 if __name__ == "__main__":

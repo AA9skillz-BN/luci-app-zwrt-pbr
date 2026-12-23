@@ -132,3 +132,218 @@ html.dark .zp-rule {
 @media (max-width: 720px) {
 	.zp-trace-grid, .zp-grid-2 { grid-template-columns: 1fr; }
 }
+
+/* ==================== v1.1.0 Multi-Uplink SVG Sankey & Trace Highlight ==================== */
+.zp-sankey-card {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
+.zp-sk-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	flex-wrap: wrap;
+}
+
+.zp-sk-title-grp {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+
+.zp-sk-title-grp h4 {
+	margin: 0;
+	font-size: 14.5px;
+	font-weight: 700;
+}
+
+.zp-sk-scroll {
+	width: 100%;
+	overflow-x: auto;
+	-webkit-overflow-scrolling: touch;
+	border-radius: 12px;
+	border: 1px solid var(--zw-border, rgba(15, 23, 42, 0.08));
+	background: var(--zw-surface-subtle, rgba(241, 245, 249, 0.55));
+	padding: 8px 6px;
+	box-sizing: border-box;
+}
+
+:root[data-theme="dark"] .zp-sk-scroll,
+html.dark .zp-sk-scroll {
+	background: rgba(11, 16, 28, 0.52);
+	border-color: rgba(148, 163, 184, 0.14);
+}
+
+.zp-sankey-svg {
+	width: 100%;
+	min-width: 560px;
+	height: auto;
+	display: block;
+}
+
+.zp-sk-colhdr {
+	fill: var(--zw-text-muted, #64748b);
+	font-size: 10.5px;
+	font-weight: 600;
+}
+
+.zp-sk-link {
+	stroke-opacity: 0.48;
+	stroke-linecap: round;
+	cursor: pointer;
+	transition: stroke-opacity 0.18s ease, stroke-width 0.18s ease;
+}
+
+.zp-sk-link.is-default {
+	stroke-opacity: 0.28;
+}
+
+.zp-sk-link.is-paused {
+	stroke-opacity: 0.22;
+}
+
+.zp-sk-link:hover,
+.zp-sk-link:focus-visible {
+	stroke-opacity: 0.92;
+	outline: none;
+}
+
+.zp-sk-link.is-traced {
+	stroke-opacity: 0.92;
+}
+
+.zp-sk-link.is-dimmed {
+	stroke-opacity: 0.14;
+}
+
+.zp-sk-pulse {
+	stroke-linecap: round;
+	stroke-opacity: 0.95;
+	animation: zp-sk-flow 1.2s linear infinite;
+}
+
+@keyframes zp-sk-flow {
+	from { stroke-dashoffset: 32; }
+	to { stroke-dashoffset: 0; }
+}
+
+.zp-sk-node {
+	outline: none;
+}
+
+.zp-sk-node.is-clickable {
+	cursor: pointer;
+}
+
+.zp-sk-box {
+	fill: var(--zw-surface-elevated, rgba(255, 255, 255, 0.92));
+	stroke: var(--zw-divider-strong, rgba(15, 23, 42, 0.16));
+	stroke-width: 1.1;
+	transition: stroke 0.15s ease, stroke-width 0.15s ease;
+}
+
+:root[data-theme="dark"] .zp-sk-box,
+html.dark .zp-sk-box {
+	fill: rgba(18, 25, 40, 0.92);
+	stroke: rgba(148, 163, 184, 0.24);
+}
+
+.zp-sk-node:hover .zp-sk-box,
+.zp-sk-node:focus-visible .zp-sk-box,
+.zp-sk-node.is-traced .zp-sk-box {
+	stroke: var(--zw-accent, #2563eb);
+	stroke-width: 2;
+}
+
+.zp-sk-node.is-state-drop .zp-sk-box {
+	stroke: var(--zw-danger, #dc2626);
+	stroke-dasharray: 4 2;
+}
+
+.zp-sk-ntitle {
+	fill: var(--zw-text, #0f172a);
+	font-size: 11px;
+	font-weight: 700;
+	pointer-events: none;
+}
+
+:root[data-theme="dark"] .zp-sk-ntitle,
+html.dark .zp-sk-ntitle {
+	fill: #f1f5f9;
+}
+
+.zp-sk-nsub {
+	fill: var(--zw-text-muted, #64748b);
+	font-size: 9.5px;
+	font-variant-numeric: tabular-nums;
+	pointer-events: none;
+}
+
+:root[data-theme="dark"] .zp-sk-nsub,
+html.dark .zp-sk-nsub {
+	fill: #94a3b8;
+}
+
+.zp-sk-hud {
+	padding: 8px 12px;
+	border-radius: 10px;
+	background: var(--zw-surface-subtle, rgba(241, 245, 249, 0.72));
+	border: 1px solid var(--zw-border, rgba(15, 23, 42, 0.08));
+	font-size: 12px;
+	font-variant-numeric: tabular-nums;
+	color: var(--zw-text-secondary, #334155);
+}
+
+:root[data-theme="dark"] .zp-sk-hud,
+html.dark .zp-sk-hud {
+	background: rgba(15, 23, 42, 0.56);
+	border-color: rgba(148, 163, 184, 0.14);
+	color: #cbd5e1;
+}
+
+.zp-sk-legend {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 12px;
+	font-size: 11.5px;
+	color: var(--zw-text-muted, #64748b);
+}
+
+.zp-sk-leg {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.zp-sk-sw {
+	display: inline-block;
+	width: 16px;
+	height: 0;
+	border-top: 3px solid var(--zw-accent, #2563eb);
+	border-radius: 2px;
+}
+
+.zp-sk-sw.is-fallback { border-top: 2.5px dashed var(--zw-warn, #d97706); }
+.zp-sk-sw.is-drop { border-top: 2.5px dotted var(--zw-danger, #dc2626); }
+.zp-sk-sw.is-default { border-top: 2.5px solid var(--zw-text-muted, #64748b); opacity: 0.65; }
+
+html[data-aurora-motion="off"] .zp-sk-pulse,
+html[data-aurora-motion="off"] .zp-sk-link,
+html[data-aurora-motion="off"] .zp-sk-box {
+	animation: none !important;
+	transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.zp-sk-pulse,
+	.zp-sk-link,
+	.zp-sk-box {
+		animation: none !important;
+		transition: none !important;
+	}
+}

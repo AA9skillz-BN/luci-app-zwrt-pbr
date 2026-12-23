@@ -1,6 +1,6 @@
 'use strict';
 
-import { readfile } from 'fs';
+import { readfile, popen } from 'fs';
 import { cursor } from 'uci';
 
 const SYSROOT = getenv('ZWRT_PBR_SYSROOT') || '';
@@ -134,6 +134,45 @@ function readRules(c) {
 	return rules;
 }
 
+function readNftCounters(enabled) {
+	let out = {};
+	if (!enabled)
+		return out;
+	let raw = '';
+	if (SYSROOT) {
+		raw = readfile(sp('/tmp/mock-nft-json')) || '';
+	} else {
+		let fd = popen('nft -j list table inet zwrt_pbr 2>/dev/null', 'r');
+		if (fd) {
+			raw = fd.read('all') || '';
+			fd.close();
+		}
+	}
+	if (!length(raw))
+		return out;
+	let parsed = null;
+	try { parsed = json(raw); } catch (e) {}
+	if (!parsed || type(parsed.nftables) != 'array')
+		return out;
+	for (let entry in parsed.nftables) {
+		let rule = entry && entry.rule;
+		if (!rule || type(rule.comment) != 'string' || substr(rule.comment, 0, 4) != 'pbr:')
+			continue;
+		let sec = substr(rule.comment, 4);
+		if (!length(sec) || type(rule.expr) != 'array')
+			continue;
+		for (let ex in rule.expr) {
+			if (ex && type(ex.counter) == 'object') {
+				if (!out[sec])
+					out[sec] = { packets: 0, bytes: 0 };
+				out[sec].packets += int(ex.counter.packets || 0);
+				out[sec].bytes += int(ex.counter.bytes || 0);
+			}
+		}
+	}
+	return out;
+}
+
 const methods = {
 	state: {
 		call: function() {
@@ -145,8 +184,14 @@ const methods = {
 			};
 			let uplinks = readUplinks();
 			let rules = readRules(c);
+			let counters = readNftCounters(global.enabled);
+			for (let r in rules) {
+				let cnt = counters[r.section];
+				r.hits_packets = cnt ? cnt.packets : 0;
+				r.hits_bytes = cnt ? cnt.bytes : 0;
+			}
 			let nft_preview = readfile(sp('/tmp/zwrt-pbr.nft')) || '';
-			return { ok: true, version: '1.0.0', global, uplinks, rules, nft_preview };
+			return { ok: true, version: '1.1.0', global, uplinks, rules, nft_preview };
 		}
 	},
 

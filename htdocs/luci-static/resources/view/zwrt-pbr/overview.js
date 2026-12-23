@@ -17,7 +17,398 @@ var callDeleteRule = rpc.declare({ object: 'luci.zwrt_pbr', method: 'delete_rule
 var callFlushAccel = rpc.declare({ object: 'luci.zwrt_pbr', method: 'flush_accel', expect: {} });
 var callTrace = rpc.declare({ object: 'luci.zwrt_pbr', method: 'trace', params: [ 'src_ip', 'dst', 'proto', 'dport' ], expect: {} });
 
+var UPLINK_PALETTE = [
+	'var(--zw-accent, #2563eb)',
+	'var(--zw-ok, #059669)',
+	'#7c3aed',
+	'#0891b2',
+	'#d97706'
+];
+
+function escHtml(s) {
+	return String(s == null ? '' : s)
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;')
+		.replace(/'/g, '&#39;');
+}
+
+function fmtBytes(n) {
+	n = Math.max(0, Number(n || 0));
+	if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GB';
+	if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+	if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+	return Math.round(n) + ' B';
+}
+
+function truncateText(s, maxLen) {
+	s = String(s || '');
+	return s.length > maxLen ? (s.slice(0, maxLen - 1) + '…') : s;
+}
+
+function summarizeRuleMatch(r) {
+	var parts = [];
+	if (r.src_addr) parts.push('源:' + r.src_addr);
+	if (r.domains) parts.push('域:' + r.domains);
+	if (r.dst_addr) parts.push('目:' + r.dst_addr);
+	if (r.dst_port) parts.push('端:' + r.dst_port);
+	if (!parts.length && r.proto && r.proto !== 'any') parts.push(r.proto.toUpperCase());
+	return parts.join(' · ') || '全匹配';
+}
+
+function computeSankeyLayout(uplinks, rules, globalCfg, traceResult) {
+	var uList = Array.isArray(uplinks) ? uplinks : [];
+	var rList = Array.isArray(rules) ? rules : [];
+	var g = globalCfg || {};
+	var enabledRules = rList.filter(function(r) { return r && r.enabled !== false; });
+	var uMap = {};
+	var uColor = {};
+	for (var i = 0; i < uList.length; i++) {
+		uMap[uList[i].iface] = uList[i];
+		uColor[uList[i].iface] = UPLINK_PALETTE[i % UPLINK_PALETTE.length];
+	}
+
+	var maxHits = 0;
+	for (var m = 0; m < enabledRules.length; m++) {
+		var hp = Math.max(0, Number(enabledRules[m].hits_packets || 0));
+		if (hp > maxHits) maxHits = hp;
+	}
+	var weightMode = maxHits > 0 ? 'live' : 'preview';
+
+	var visibleRules = enabledRules.slice(0, 7);
+	var overflowRules = enabledRules.slice(7);
+
+	function resolveRoute(r) {
+		var u = uMap[r.target];
+		if (u && u.up)
+			return { kind: 'target', targetId: u.iface, color: uColor[u.iface] || UPLINK_PALETTE[0] };
+		if (r.on_fail === 'strict')
+			return { kind: 'drop', targetId: '__drop_dst__', color: 'var(--zw-danger, #dc2626)' };
+		return { kind: 'fallback', targetId: '__default_dst__', color: 'var(--zw-warn, #d97706)' };
+	}
+
+	var needDrop = !!(traceResult && traceResult.action === 'drop_strict');
+	for (var d = 0; d < enabledRules.length; d++) {
+		if (resolveRoute(enabledRules[d]).kind === 'drop') {
+			needDrop = true;
+			break;
+		}
+	}
+
+	var leftNodes = [];
+	for (var vi = 0; vi < visibleRules.length; vi++) {
+		var vr = visibleRules[vi];
+		leftNodes.push({
+			id: 'rule:' + vr.section,
+			ruleSection: vr.section,
+			rule: vr,
+			title: '#' + vr.priority + ' ' + (vr.name || vr.section),
+			sub: summarizeRuleMatch(vr),
+			hitsPackets: Math.max(0, Number(vr.hits_packets || 0)),
+			hitsBytes: Math.max(0, Number(vr.hits_bytes || 0)),
+			clickable: true,
+			traced: false
+		});
+	}
+
+	if (overflowRules.length > 0) {
+		var ovPkts = 0;
+		var ovBytes = 0;
+		for (var oi = 0; oi < overflowRules.length; oi++) {
+			ovPkts += Math.max(0, Number(overflowRules[oi].hits_packets || 0));
+			ovBytes += Math.max(0, Number(overflowRules[oi].hits_bytes || 0));
+		}
+		leftNodes.push({
+			id: '__overflow_src__',
+			ruleSection: '',
+			rule: null,
+			title: '+' + overflowRules.length + ' 条其他规则',
+			sub: '高优先级之后的启用规则',
+			hitsPackets: ovPkts,
+			hitsBytes: ovBytes,
+			clickable: false,
+			traced: false
+		});
+	}
+
+	leftNodes.push({
+		id: '__default_src__',
+		ruleSection: '',
+		rule: null,
+		title: '其余局域网流量',
+		sub: '未命中规则走默认主路由',
+		hitsPackets: 0,
+		hitsBytes: 0,
+		clickable: false,
+		traced: false
+	});
+
+	var rightNodes = [];
+	var rightAgg = {};
+	for (var ui = 0; ui < uList.length; ui++) {
+		var up = uList[ui];
+		rightAgg[up.iface] = { packets: 0, bytes: 0 };
+		rightNodes.push({
+			id: up.iface,
+			title: String(up.iface || '').toUpperCase(),
+			sub: (up.device || '--') + ' · ' + (up.mark || ''),
+			state: up.up ? 'up' : 'down',
+			color: uColor[up.iface] || UPLINK_PALETTE[0],
+			hitsPackets: 0,
+			hitsBytes: 0,
+			traced: false
+		});
+	}
+	rightAgg['__default_dst__'] = { packets: 0, bytes: 0 };
+	rightNodes.push({
+		id: '__default_dst__',
+		title: '系统默认路由',
+		sub: '主路由表 / 离线回退',
+		state: 'default',
+		color: 'var(--zw-text-muted, #64748b)',
+		hitsPackets: 0,
+		hitsBytes: 0,
+		traced: false
+	});
+	if (needDrop) {
+		rightAgg['__drop_dst__'] = { packets: 0, bytes: 0 };
+		rightNodes.push({
+			id: '__drop_dst__',
+			title: '严格阻断 (DROP)',
+			sub: '离线防泄漏拦截',
+			state: 'drop',
+			color: 'var(--zw-danger, #dc2626)',
+			hitsPackets: 0,
+			hitsBytes: 0,
+			traced: false
+		});
+	}
+
+	var rows = Math.max(leftNodes.length, rightNodes.length, 2);
+	var height = Math.max(200, Math.min(440, 44 + rows * 46));
+	var padTop = 34;
+	var padBottom = 16;
+	var usableH = height - padTop - padBottom;
+	var nodeH = 34;
+
+	function placeColumn(nodes, x) {
+		var n = nodes.length;
+		var gap = n > 1 ? (usableH - nodeH) / (n - 1) : 0;
+		for (var k = 0; k < n; k++) {
+			var cy = n === 1 ? (padTop + usableH / 2) : (padTop + nodeH / 2 + k * gap);
+			nodes[k].x = x;
+			nodes[k].y = Math.round((cy - nodeH / 2) * 10) / 10;
+			nodes[k].w = 172;
+			nodes[k].h = nodeH;
+			nodes[k].cy = Math.round(cy * 10) / 10;
+		}
+	}
+	placeColumn(leftNodes, 14);
+	placeColumn(rightNodes, 574);
+
+	var leftById = {};
+	var rightById = {};
+	for (var li = 0; li < leftNodes.length; li++) leftById[leftNodes[li].id] = leftNodes[li];
+	for (var ri = 0; ri < rightNodes.length; ri++) rightById[rightNodes[ri].id] = rightNodes[ri];
+
+	function calcWidth(pkts, isDef) {
+		if (isDef) return weightMode === 'live' ? 5 : 4.5;
+		if (weightMode !== 'live') return 6;
+		var ratio = Math.log10(1 + Math.max(0, pkts)) / Math.log10(1 + Math.max(1, maxHits));
+		return Math.round(Math.max(3, Math.min(16, 3 + ratio * 13)) * 10) / 10;
+	}
+
+	var hasTrace = !!(traceResult && typeof traceResult === 'object');
+	var tracedSection = (hasTrace && traceResult.matched && traceResult.rule_section) ? traceResult.rule_section : '';
+	var tracedDefault = hasTrace && !traceResult.matched;
+
+	var links = [];
+	for (var v = 0; v < visibleRules.length; v++) {
+		var r = visibleRules[v];
+		var rt = resolveRoute(r);
+		var pkts = Math.max(0, Number(r.hits_packets || 0));
+		var bytes = Math.max(0, Number(r.hits_bytes || 0));
+		if (rightAgg[rt.targetId]) {
+			rightAgg[rt.targetId].packets += pkts;
+			rightAgg[rt.targetId].bytes += bytes;
+		}
+		var isTr = (tracedSection !== '' && tracedSection === r.section);
+		links.push({
+			sourceId: 'rule:' + r.section,
+			targetId: rt.targetId,
+			ruleSection: r.section,
+			label: (r.name || r.section) + ' → ' + (rt.targetId === '__default_dst__' ? '默认路由(回退)' : (rt.targetId === '__drop_dst__' ? '严格阻断 DROP' : rt.targetId.toUpperCase())),
+			detail: summarizeRuleMatch(r) + ' · ' + (r.on_fail === 'strict' ? '离线阻断' : '离线回退'),
+			kind: rt.kind,
+			color: rt.color,
+			hitsPackets: pkts,
+			hitsBytes: bytes,
+			width: calcWidth(pkts, false),
+			traced: isTr,
+			dimmed: hasTrace && !isTr
+		});
+	}
+
+	if (overflowRules.length > 0) {
+		var groups = {};
+		for (var o = 0; o < overflowRules.length; o++) {
+			var orule = overflowRules[o];
+			var ort = resolveRoute(orule);
+			var gKey = ort.kind + ':' + ort.targetId;
+			if (!groups[gKey]) {
+				groups[gKey] = {
+					kind: ort.kind,
+					targetId: ort.targetId,
+					color: ort.color,
+					count: 0,
+					packets: 0,
+					bytes: 0,
+					traced: false,
+					tracedName: ''
+				};
+			}
+			var grp = groups[gKey];
+			grp.count++;
+			grp.packets += Math.max(0, Number(orule.hits_packets || 0));
+			grp.bytes += Math.max(0, Number(orule.hits_bytes || 0));
+			if (tracedSection !== '' && tracedSection === orule.section) {
+				grp.traced = true;
+				grp.tracedName = orule.name || orule.section;
+			}
+		}
+		Object.keys(groups).forEach(function(gk) {
+			var gItem = groups[gk];
+			if (rightAgg[gItem.targetId]) {
+				rightAgg[gItem.targetId].packets += gItem.packets;
+				rightAgg[gItem.targetId].bytes += gItem.bytes;
+			}
+			links.push({
+				sourceId: '__overflow_src__',
+				targetId: gItem.targetId,
+				ruleSection: '',
+				label: (gItem.tracedName ? ('命中 ' + gItem.tracedName + ' (+' + gItem.count + ' 条聚合)') : ('+' + gItem.count + ' 条规则')) +
+					' → ' + (gItem.targetId === '__default_dst__' ? '默认路由' : (gItem.targetId === '__drop_dst__' ? '严格阻断 DROP' : gItem.targetId.toUpperCase())),
+				detail: '合并展示优先级靠后的启用规则',
+				kind: gItem.kind,
+				color: gItem.color,
+				hitsPackets: gItem.packets,
+				hitsBytes: gItem.bytes,
+				width: calcWidth(gItem.packets, false),
+				traced: gItem.traced,
+				dimmed: hasTrace && !gItem.traced
+			});
+		});
+	}
+
+	links.push({
+		sourceId: '__default_src__',
+		targetId: '__default_dst__',
+		ruleSection: '',
+		label: '其余局域网流量 → 系统默认路由',
+		detail: g.enabled ? '未命中策略规则时的系统默认转发路径' : '策略路由总开关当前未启用（预览模式）',
+		kind: 'default',
+		color: 'var(--zw-text-muted, #64748b)',
+		hitsPackets: 0,
+		hitsBytes: 0,
+		width: calcWidth(0, true),
+		traced: tracedDefault,
+		dimmed: hasTrace && !tracedDefault
+	});
+
+	for (var rn = 0; rn < rightNodes.length; rn++) {
+		var rnode = rightNodes[rn];
+		if (rightAgg[rnode.id]) {
+			rnode.hitsPackets = rightAgg[rnode.id].packets;
+			rnode.hitsBytes = rightAgg[rnode.id].bytes;
+		}
+	}
+
+	for (var lk = 0; lk < links.length; lk++) {
+		var ln = links[lk];
+		var sn = leftById[ln.sourceId];
+		var tn = rightById[ln.targetId];
+		ln.x1 = sn ? (sn.x + sn.w) : 186;
+		ln.y1 = sn ? sn.cy : 100;
+		ln.x2 = tn ? tn.x : 574;
+		ln.y2 = tn ? tn.cy : 100;
+		if (ln.traced) {
+			if (sn) sn.traced = true;
+			if (tn) tn.traced = true;
+		}
+	}
+
+	return {
+		width: 760,
+		height: height,
+		enabled: !!g.enabled,
+		weightMode: weightMode,
+		hasTrace: hasTrace,
+		leftNodes: leftNodes,
+		rightNodes: rightNodes,
+		links: links
+	};
+}
+
+function renderSankeySvg(layout) {
+	if (!layout) return '';
+	var linksSvg = '';
+	for (var i = 0; i < layout.links.length; i++) {
+		var l = layout.links[i];
+		var dx = (l.x2 - l.x1) * 0.48;
+		var dPath = 'M' + l.x1 + ',' + l.y1 + ' C' + (l.x1 + dx).toFixed(1) + ',' + l.y1 + ' ' + (l.x2 - dx).toFixed(1) + ',' + l.y2 + ' ' + l.x2 + ',' + l.y2;
+		var cls = 'zp-sk-link is-' + l.kind + (l.traced ? ' is-traced' : '') + (l.dimmed ? ' is-dimmed' : '') + (!layout.enabled && l.kind !== 'default' ? ' is-paused' : '');
+		var dash = l.kind === 'fallback' ? ' stroke-dasharray="6 4"' : (l.kind === 'drop' ? ' stroke-dasharray="4 3"' : '');
+		var aria = l.label + (l.hitsPackets > 0 ? (' · 命中 ' + l.hitsPackets + ' 次 (' + fmtBytes(l.hitsBytes) + ')') : '');
+		linksSvg += '<path class="' + cls + '" d="' + dPath + '" fill="none" stroke="' + escHtml(l.color) + '" stroke-width="' + l.width + '"' + dash +
+			' tabindex="0" role="button" data-lidx="' + i + '" aria-label="' + escHtml(aria) + '"/>';
+		if (l.traced) {
+			linksSvg += '<path class="zp-sk-pulse" d="' + dPath + '" fill="none" stroke="' + escHtml(l.color) + '" stroke-width="' + Math.max(2.5, Math.min(5, l.width * 0.55)).toFixed(1) + '" stroke-dasharray="8 8" pointer-events="none"/>';
+		}
+	}
+
+	var leftSvg = '';
+	for (var li = 0; li < layout.leftNodes.length; li++) {
+		var ln = layout.leftNodes[li];
+		var lCls = 'zp-sk-node is-left' + (ln.clickable ? ' is-clickable' : '') + (ln.traced ? ' is-traced' : '');
+		var lAria = ln.title + ' · ' + ln.sub + (ln.hitsPackets > 0 ? (' · 命中 ' + ln.hitsPackets + ' 次') : '');
+		leftSvg += '<g class="' + lCls + '" tabindex="0" role="button" data-nkind="left" data-nidx="' + li + '" data-sec="' + escHtml(ln.ruleSection) + '" aria-label="' + escHtml(lAria) + '">' +
+			'<rect class="zp-sk-box" x="' + ln.x + '" y="' + ln.y + '" width="' + ln.w + '" height="' + ln.h + '" rx="8"/>' +
+			'<text class="zp-sk-ntitle" x="' + (ln.x + 10) + '" y="' + (ln.y + 14.5) + '">' + escHtml(truncateText(ln.title, 18)) + '</text>' +
+			'<text class="zp-sk-nsub" x="' + (ln.x + 10) + '" y="' + (ln.y + 27) + '">' + escHtml(truncateText(ln.hitsPackets > 0 ? (ln.hitsPackets + ' 次命中 · ' + ln.sub) : ln.sub, 22)) + '</text>' +
+			'</g>';
+	}
+
+	var rightSvg = '';
+	for (var ri = 0; ri < layout.rightNodes.length; ri++) {
+		var rn = layout.rightNodes[ri];
+		var rCls = 'zp-sk-node is-right is-state-' + rn.state + (rn.traced ? ' is-traced' : '');
+		var dotColor = rn.state === 'up' ? 'var(--zw-ok, #059669)' : (rn.state === 'down' || rn.state === 'drop' ? 'var(--zw-danger, #dc2626)' : 'var(--zw-text-muted, #64748b)');
+		var rSub = rn.hitsPackets > 0 ? (rn.hitsPackets + ' 次命中 · ' + rn.sub) : rn.sub;
+		var rAria = rn.title + ' · ' + (rn.state === 'up' ? '在线' : (rn.state === 'down' ? '离线' : rn.state)) + ' · ' + rSub;
+		rightSvg += '<g class="' + rCls + '" tabindex="0" role="button" data-nkind="right" data-nidx="' + ri + '" aria-label="' + escHtml(rAria) + '">' +
+			'<rect class="zp-sk-box" x="' + rn.x + '" y="' + rn.y + '" width="' + rn.w + '" height="' + rn.h + '" rx="8"/>' +
+			'<circle cx="' + (rn.x + 12) + '" cy="' + (rn.y + 12) + '" r="3.5" fill="' + dotColor + '"/>' +
+			'<text class="zp-sk-ntitle" x="' + (rn.x + 21) + '" y="' + (rn.y + 15) + '">' + escHtml(truncateText(rn.title, 15)) + '</text>' +
+			'<text class="zp-sk-nsub" x="' + (rn.x + 10) + '" y="' + (rn.y + 27) + '">' + escHtml(truncateText(rSub, 22)) + '</text>' +
+			'</g>';
+	}
+
+	return '<svg class="zp-sankey-svg" viewBox="0 0 ' + layout.width + ' ' + layout.height + '" role="img" aria-label="多出口策略路由分流桑基图">' +
+		'<text class="zp-sk-colhdr" x="18" y="18">策略规则 / 流量来源</text>' +
+		'<text class="zp-sk-colhdr" x="578" y="18">目标出口 / 执行动作</text>' +
+		linksSvg +
+		leftSvg +
+		rightSvg +
+		'</svg>';
+}
+
 return view.extend({
+	escHtml: escHtml,
+	fmtBytes: fmtBytes,
+	computeSankeyLayout: computeSankeyLayout,
+	renderSankeySvg: renderSankeySvg,
+
 	load: function() {
 		return callState().catch(function() { return { ok: false, global: {}, uplinks: [], rules: [] }; });
 	},
@@ -27,13 +418,15 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'zwrt-pbr-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('view/zwrt-pbr/overview.css') + '?v=1.0.0';
+			link.href = L.resource('view/zwrt-pbr/overview.css') + '?v=1.1.0';
 			document.head.appendChild(link);
 		}
 
 		var state = initial || { global: {}, uplinks: [], rules: [], nft_preview: '' };
+		var lastTrace = null;
 		var root = E('div', { 'class': 'zp-page' });
 		var uplinkHost = E('section', { 'class': 'zp-uplinks' });
+		var sankeyHost = E('section', { 'class': 'zp-card zp-sankey-card' });
 		var ruleHost = E('section', { 'class': 'zp-rules' });
 		var traceOut = E('div', { 'class': 'zp-trace-res', 'hidden': 'hidden' }, '');
 
@@ -200,12 +593,114 @@ return view.extend({
 							var tone = !res.matched ? 'is-muted' : (res.action === 'route_via_target' ? 'is-ok' : (res.action === 'drop_strict' ? 'is-bad' : 'is-warn'));
 							traceOut.className = 'zp-trace-res ' + tone;
 							traceOut.textContent = (res && res.reason) || '追踪失败';
+							lastTrace = res || null;
+							paintSankey();
 						});
 					}
 				}, '追踪测试')
 			]),
 			traceOut
 		]);
+
+		function paintSankey() {
+			var layout = computeSankeyLayout(state.uplinks, state.rules, state.global, lastTrace);
+			var modeText = !layout.enabled
+				? '引擎未启用 · 拓扑预览'
+				: (layout.weightMode === 'live' ? '按规则命中计数加权' : '规则拓扑预览（尚无命中计数）');
+			var defaultHud = lastTrace && lastTrace.reason
+				? ('追踪高亮：' + lastTrace.reason)
+				: '悬停或聚焦任意规则节点与流带查看详情 · 点击规则节点直接编辑';
+
+			var headActs = '<button type="button" class="btn zp-sk-btn" data-sk-act="refresh">刷新计数</button>';
+			if (lastTrace)
+				headActs = '<button type="button" class="btn zp-sk-btn" data-sk-act="clear-trace">清除追踪高亮</button>' + headActs;
+
+			sankeyHost.innerHTML = '' +
+				'<div class="zp-sk-head">' +
+				'<div class="zp-sk-title-grp">' +
+				'<h4>多出口策略分流图</h4>' +
+				'<span class="zp-pill ' + (layout.weightMode === 'live' ? 'is-ok' : 'is-muted') + '">' + escHtml(modeText) + '</span>' +
+				'</div>' +
+				'<div class="zp-acts">' + headActs + '</div>' +
+				'</div>' +
+				'<div class="zp-sk-scroll">' + renderSankeySvg(layout) + '</div>' +
+				'<div class="zp-sk-hud" data-zp="sk-hud" aria-live="polite">' + escHtml(defaultHud) + '</div>' +
+				'<div class="zp-sk-legend">' +
+				'<span class="zp-sk-leg"><i class="zp-sk-sw is-target"></i>正常分流</span>' +
+				'<span class="zp-sk-leg"><i class="zp-sk-sw is-fallback"></i>离线回退默认</span>' +
+				'<span class="zp-sk-leg"><i class="zp-sk-sw is-drop"></i>严格阻断 DROP</span>' +
+				'<span class="zp-sk-leg"><i class="zp-sk-sw is-default"></i>未命中走默认</span>' +
+				'</div>';
+
+			var hud = sankeyHost.querySelector('[data-zp="sk-hud"]');
+			var clrBtn = sankeyHost.querySelector('[data-sk-act="clear-trace"]');
+			if (clrBtn) {
+				clrBtn.addEventListener('click', function() {
+					lastTrace = null;
+					paintSankey();
+				});
+			}
+			var refBtn = sankeyHost.querySelector('[data-sk-act="refresh"]');
+			if (refBtn) {
+				refBtn.addEventListener('click', function() { reload(); });
+			}
+
+			var ruleBySec = {};
+			(state.rules || []).forEach(function(item) { ruleBySec[item.section] = item; });
+
+			var linkEls = sankeyHost.querySelectorAll('.zp-sk-link');
+			for (var li = 0; li < linkEls.length; li++) {
+				linkEls[li].addEventListener('mouseenter', function() {
+					var l = layout.links[Number(this.getAttribute('data-lidx'))];
+					if (l && hud) {
+						hud.textContent = l.label + ' · ' + l.detail + (l.hitsPackets > 0 ? (' · 命中 ' + l.hitsPackets + ' 次 (' + fmtBytes(l.hitsBytes) + ')') : '');
+					}
+				});
+				linkEls[li].addEventListener('focus', function() {
+					var l = layout.links[Number(this.getAttribute('data-lidx'))];
+					if (l && hud) {
+						hud.textContent = l.label + ' · ' + l.detail + (l.hitsPackets > 0 ? (' · 命中 ' + l.hitsPackets + ' 次 (' + fmtBytes(l.hitsBytes) + ')') : '');
+					}
+				});
+				linkEls[li].addEventListener('mouseleave', function() { if (hud) hud.textContent = defaultHud; });
+				linkEls[li].addEventListener('blur', function() { if (hud) hud.textContent = defaultHud; });
+			}
+
+			var nodeEls = sankeyHost.querySelectorAll('.zp-sk-node');
+			for (var ni = 0; ni < nodeEls.length; ni++) {
+				nodeEls[ni].addEventListener('mouseenter', function() {
+					var kind = this.getAttribute('data-nkind');
+					var idx = Number(this.getAttribute('data-nidx'));
+					var nd = kind === 'left' ? layout.leftNodes[idx] : layout.rightNodes[idx];
+					if (nd && hud) {
+						hud.textContent = nd.title + ' · ' + nd.sub + (nd.hitsPackets > 0 ? (' · 累计命中 ' + nd.hitsPackets + ' 次 (' + fmtBytes(nd.hitsBytes) + ')') : '');
+					}
+				});
+				nodeEls[ni].addEventListener('focus', function() {
+					var kind = this.getAttribute('data-nkind');
+					var idx = Number(this.getAttribute('data-nidx'));
+					var nd = kind === 'left' ? layout.leftNodes[idx] : layout.rightNodes[idx];
+					if (nd && hud) {
+						hud.textContent = nd.title + ' · ' + nd.sub + (nd.hitsPackets > 0 ? (' · 累计命中 ' + nd.hitsPackets + ' 次 (' + fmtBytes(nd.hitsBytes) + ')') : '');
+					}
+				});
+				nodeEls[ni].addEventListener('mouseleave', function() { if (hud) hud.textContent = defaultHud; });
+				nodeEls[ni].addEventListener('blur', function() { if (hud) hud.textContent = defaultHud; });
+				nodeEls[ni].addEventListener('click', function() {
+					var sec = this.getAttribute('data-sec');
+					if (sec && ruleBySec[sec]) openRuleModal(ruleBySec[sec]);
+				});
+				nodeEls[ni].addEventListener('keydown', function(ev) {
+					if (ev.key === 'Enter' || ev.key === ' ') {
+						var sec = this.getAttribute('data-sec');
+						if (sec && ruleBySec[sec]) {
+							ev.preventDefault();
+							openRuleModal(ruleBySec[sec]);
+						}
+					}
+				});
+			}
+		}
 
 		function paint() {
 			uplinkHost.innerHTML = '';
@@ -219,6 +714,8 @@ return view.extend({
 					E('div', { 'class': 'zp-u-meta' }, 'IP: ' + (u.ip || '--') + (u.gateway ? (' · GW: ' + u.gateway) : ''))
 				]));
 			});
+
+			paintSankey();
 
 			ruleHost.innerHTML = '';
 			var rules = state.rules || [];
@@ -255,6 +752,7 @@ return view.extend({
 
 		root.appendChild(header);
 		root.appendChild(uplinkHost);
+		root.appendChild(sankeyHost);
 		root.appendChild(traceCard);
 		root.appendChild(ruleHost);
 		paint();
