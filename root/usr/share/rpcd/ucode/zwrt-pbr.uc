@@ -662,7 +662,7 @@ const methods = {
 						mark_mask: MARK_MASK,
 						table: u.table,
 						action: 'route_via_target',
-						reason: '命中规则「' + r.name + '」' + viaNote + '，将经由出口 ' + r.target + ' (' + (u.device || '--') + ') [' + family.toUpperCase() + '] 转发'
+						reason: '命中规则「' + r.name + '」' + viaNote + '，将经由出口 ' + r.target + ' (' + (u.device || '--') + ') [' + uc(family) + '] 转发'
 					};
 				}
 				if (r.on_fail == 'strict') {

@@ -38,6 +38,8 @@ class ZwrtPbrTests(unittest.TestCase):
         self.assertNotIn("(?:", uc)
         self.assertNotIn("/\\x00/", uc)
         self.assertNotRegex(uc, r"/[^/\n]*(\+\?|\*\?|\?\?)[^/\n]*/", "ucode uses POSIX ERE; lazy quantifiers fail")
+        self.assertNotRegex(uc, r"/[^/\n]*(?<!\\)\[[^\]\n]*\\[sdwSDW][^\]\n]*\][^/\n]*/", "ucode POSIX ERE treats \\s inside [...] as literal s")
+        self.assertNotRegex(uc, r"\.(toUpperCase|toLowerCase|startsWith|endsWith|includes)\(", "ucode strings have no JS prototype methods; use uc()/lc()/index()")
         self.assertIn("version: '1.2.0'", uc)
         self.assertIn("readNftCounters", uc)
         self.assertIn("hits_packets", uc)
