@@ -1,26 +1,52 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# zwrt-pbr —— Pure nftables fwmark + ip rule + dnsmasq nftset policy-based routing engine.
-# Automatically flushes flow offload / TurboACC tables on rule changes.
+# zwrt-pbr —— Pure nftables bitmask fwmark + dual-stack ip -4/-6 rule + dnsmasq nftset PBR engine.
+# Shares ZWRT 32-bit mark space cleanly: bits 20-23 (0x00f00000, inv 0xff0fffff), slots 1..15 (tables 101..115).
 
 set -u
 
 SR="${ZWRT_PBR_SYSROOT:-}"
 CFG_FILE="${SR}/etc/config/zwrt_pbr"
 NET_CFG="${SR}/etc/config/network"
+FW_CFG="${SR}/etc/config/firewall"
 NFT_OUT="${SR}/tmp/zwrt-pbr.nft"
 DNSMASQ_OUT="${SR}/tmp/dnsmasq.d/95-zwrt-pbr.conf"
+DNSMASQ_CAP_FILE="${SR}/tmp/zwrt-pbr-dnsmasq-cap"
 UPLINKS_STATE="${SR}/tmp/zwrt-pbr-uplinks"
-RULE_PREF_BASE=20100
+LOCK_DIR="${SR}/var/lock"
+LOCK_FILE="${LOCK_DIR}/zwrt-pbr.lock"
+LOCK_FALLBACK_DIR=""
 
-mkdir -p "${SR}/tmp/dnsmasq.d" 2>/dev/null || true
+MARK_MASK="0x00f00000"
+MARK_INV="0xff0fffff"
+RULE_PREF_BASE=20100
+MAX_UPLINKS=15
+
+mkdir -p "${SR}/tmp/dnsmasq.d" "$LOCK_DIR" 2>/dev/null || true
 
 log() { logger -t zwrt-pbr "$*" 2>/dev/null || true; }
+
+acquire_lock() {
+	if command -v flock >/dev/null 2>&1; then
+		exec 9>"$LOCK_FILE"
+		flock -x 9
+	else
+		local tries=0
+		LOCK_FALLBACK_DIR="${LOCK_FILE}.d"
+		while ! mkdir "$LOCK_FALLBACK_DIR" 2>/dev/null; do
+			tries=$(( tries + 1 ))
+			[ "$tries" -ge 50 ] && break
+			sleep 0.1 2>/dev/null || sleep 1
+		done
+		trap 'rmdir "${LOCK_FALLBACK_DIR:-}" 2>/dev/null || true' EXIT
+	fi
+}
 
 read_global() {
 	ENABLED="0"
 	AUTO_FLUSH="1"
 	DEF_FAIL="fallback"
+	SRC_IFACES="br-lan"
 	[ -f "$CFG_FILE" ] || return 0
 	local in_g=0 line k v
 	while IFS= read -r line; do
@@ -31,51 +57,248 @@ read_global() {
 				[ "$in_g" = 1 ] || continue
 				set -- $line
 				[ "${1:-}" = "option" ] || continue
-				k="${2:-}"; v=$(echo "${3:-}" | tr -d "'\"")
+				k="${2:-}"
+				shift 2
+				v=$(printf '%s' "$*" | tr -d "'\"")
 				case "$k" in
 					enabled) ENABLED="$v" ;;
 					auto_flush_accel) AUTO_FLUSH="$v" ;;
 					default_on_fail) [ -n "$v" ] && DEF_FAIL="$v" ;;
+					src_ifaces) [ -n "$v" ] && SRC_IFACES="$v" ;;
 				esac
 				;;
 		esac
 	done < "$CFG_FILE"
 }
 
-# Discover uplink interfaces into TSV: iface \t up(1|0) \t dev \t gw \t ip \t tid \t mark
+probe_dnsmasq_nftset() {
+	DNSMASQ_NFTSET="0"
+	if [ -n "$SR" ]; then
+		if [ -r "${SR}/tmp/mock-dnsmasq-ver" ]; then
+			if grep -Eq '(^|[[:space:]])nftset([[:space:]]|$)' "${SR}/tmp/mock-dnsmasq-ver"; then
+				DNSMASQ_NFTSET="1"
+			fi
+		else
+			DNSMASQ_NFTSET="1"
+		fi
+	elif command -v dnsmasq >/dev/null 2>&1; then
+		if dnsmasq --version 2>/dev/null | grep -Eq '(^|[[:space:]])nftset([[:space:]]|$)'; then
+			DNSMASQ_NFTSET="1"
+		fi
+	fi
+	printf '%s\n' "$DNSMASQ_NFTSET" > "$DNSMASQ_CAP_FILE" 2>/dev/null || true
+}
+
+# Parse firewall zones to distinguish WAN vs internal (LAN/guest/iot) interfaces
+parse_fw_zones() {
+	WAN_ZONE_IFS=""
+	LAN_ZONE_IFS=""
+	[ -f "$FW_CFG" ] || return 0
+	local out
+	out=$(awk '
+	function clean(s) { gsub(/^["'\'']|["'\'']$/, "", s); return s }
+	function flush_z() {
+		if (!in_z || nets == "") return
+		is_wan = (zname ~ /^wan/ || masq == "1" || masq6 == "1") ? 1 : 0
+		n = split(nets, arr, " ")
+		for (i = 1; i <= n; i++) {
+			if (arr[i] == "") continue
+			if (is_wan) wifs = wifs " " arr[i]
+			else lifs = lifs " " arr[i]
+		}
+	}
+	/^config zone/ { flush_z(); in_z=1; zname=""; masq="0"; masq6="0"; nets=""; next }
+	/^config / { flush_z(); in_z=0; next }
+	in_z && ($1 == "option" || $1 == "list") {
+		k=$2; $1=""; $2=""; sub(/^[ \t]+/, ""); v=clean($0)
+		if (k == "name") zname=tolower(v)
+		else if (k == "masq") masq=v
+		else if (k == "masq6") masq6=v
+		else if (k == "network") nets = nets " " v
+	}
+	END { flush_z(); printf "WAN:%s\nLAN:%s\n", wifs, lifs }
+	' "$FW_CFG")
+	WAN_ZONE_IFS=$(printf '%s\n' "$out" | sed -n 's/^WAN://p')
+	LAN_ZONE_IFS=$(printf '%s\n' "$out" | sed -n 's/^LAN://p')
+}
+
+in_word_list() {
+	case " $2 " in
+		*" $1 "*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+# Parse ubus network.interface.<iface> status JSON into pipe-separated fields:
+# up|dev|ip4|gw4|ip6|gw6|has_def
+parse_ubus_iface_json() {
+	local st="$1" up=0 dev="" ip4="" gw4="" ip6="" gw6="" has_def=0
+	if command -v jsonfilter >/dev/null 2>&1; then
+		[ "$(printf '%s' "$st" | jsonfilter -e '@.up' 2>/dev/null)" = "true" ] && up=1
+		dev=$(printf '%s' "$st" | jsonfilter -e '@.l3_device' 2>/dev/null || true)
+		[ -n "$dev" ] || dev=$(printf '%s' "$st" | jsonfilter -e '@.device' 2>/dev/null || true)
+		ip4=$(printf '%s' "$st" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null || true)
+		gw4=$(printf '%s' "$st" | jsonfilter -e '@.route[@.target="0.0.0.0" && @.mask=0].nexthop' 2>/dev/null | head -n 1 || true)
+		[ -n "$gw4" ] && has_def=1
+		[ "$gw4" = "0.0.0.0" ] && gw4=""
+		ip6=$(printf '%s' "$st" | jsonfilter -e '@["ipv6-address"][*].address' 2>/dev/null | awk 'tolower($0) !~ /^fe80:/ && $0 != "" {print; exit}' || true)
+		if [ -z "$ip6" ]; then
+			ip6=$(printf '%s' "$st" | jsonfilter -e '@["ipv6-prefix-assignment"][0]["local-address"].address' 2>/dev/null || true)
+		fi
+		gw6=$(printf '%s' "$st" | jsonfilter -e '@.route[@.target="::" && @.mask=0].nexthop' 2>/dev/null | awk '$0 != "::" && $0 != "" {print; exit}' || true)
+		[ -n "$gw6" ] && has_def=1
+	else
+		printf '%s' "$st" | grep -q '"up"[[:space:]]*:[[:space:]]*true' && up=1
+		dev=$(printf '%s' "$st" | sed -n 's/.*"l3_device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+		[ -n "$dev" ] || dev=$(printf '%s' "$st" | sed -n 's/.*"device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+		ip4=$(printf '%s' "$st" | sed -n 's/.*"address"[[:space:]]*:[[:space:]]*"\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' | head -n 1)
+		gw4=$(printf '%s' "$st" | sed -n 's/.*"nexthop"[[:space:]]*:[[:space:]]*"\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' | head -n 1)
+		[ "$gw4" = "0.0.0.0" ] && gw4=""
+		ip6=$(printf '%s' "$st" | awk '{
+			s=$0
+			while (match(s, /"address"[[:space:]]*:[[:space:]]*"[0-9a-fA-F:]+:[0-9a-fA-F:]*"/)) {
+				m=substr(s, RSTART, RLENGTH)
+				sub(/^"address"[[:space:]]*:[[:space:]]*"/, "", m); sub(/"$/, "", m)
+				if (tolower(m) !~ /^fe80:/) { print m; exit }
+				s=substr(s, RSTART + RLENGTH)
+			}
+		}')
+		gw6=$(printf '%s' "$st" | awk '{
+			s=$0
+			while (match(s, /"nexthop"[[:space:]]*:[[:space:]]*"[0-9a-fA-F:]+:[0-9a-fA-F:]*"/)) {
+				m=substr(s, RSTART, RLENGTH)
+				sub(/^"nexthop"[[:space:]]*:[[:space:]]*"/, "", m); sub(/"$/, "", m)
+				if (m != "::") { print m; exit }
+				s=substr(s, RSTART + RLENGTH)
+			}
+		}')
+		if printf '%s' "$st" | grep -Eq '"target"[[:space:]]*:[[:space:]]*"(0\.0\.0\.0|::)"'; then
+			has_def=1
+		fi
+	fi
+	printf '%s|%s|%s|%s|%s|%s|%s\n' "$up" "$dev" "$ip4" "$gw4" "$ip6" "$gw6" "$has_def"
+}
+
+# Discover uplink interfaces into 9-column TSV:
+# iface \t up(1|0) \t dev \t gw4 \t ip4 \t tid \t mark_hex \t gw6 \t ip6
 discover_uplinks() {
 	: > "$UPLINKS_STATE"
 	if [ -n "$SR" ] && [ -r "${SR}/tmp/mock-uplinks" ]; then
 		cp "${SR}/tmp/mock-uplinks" "$UPLINKS_STATE"
 		return 0
 	fi
-	local ifaces=""
-	if [ -f "$NET_CFG" ]; then
-		ifaces=$(awk '/^config interface/ {n=$3; gsub(/^["'\'']|["'\'']$/, "", n); if (n!="loopback" && n!="lan" && n!="wan6" && n!="") print n}' "$NET_CFG")
+	[ -f "$NET_CFG" ] || return 0
+
+	parse_fw_zones
+	local raw_file="${SR}/tmp/zwrt-pbr-uplinks.raw.$$"
+	: > "$raw_file"
+
+	local net_list
+	net_list=$(awk '
+	function clean(s) { gsub(/^["'\'']|["'\'']$/, "", s); return s }
+	function emit() {
+		if (in_i && name != "" && name != "loopback" && name != "lan") {
+			printf "%s|%s\n", name, dev
+		}
+	}
+	/^config interface/ { emit(); in_i=1; name=clean($3); dev=""; next }
+	/^config / { emit(); in_i=0; next }
+	in_i && $1 == "option" && ($2 == "device" || $2 == "ifname") {
+		if (dev == "") dev=clean($3)
+	}
+	END { emit() }
+	' "$NET_CFG")
+
+	local can_ubus=0
+	if [ -z "$SR" ] || [ "${ZWRT_PBR_ALLOW_MOCK_UBUS:-0}" = "1" ]; then
+		command -v ubus >/dev/null 2>&1 && can_ubus=1
 	fi
-	local tid=101
-	for iface in $ifaces; do
-		local up=0 dev="" gw="" ip="" mark_hex
-		mark_hex=$(printf '0x%x' "$tid")
-		if [ -z "$SR" ] && command -v ubus >/dev/null 2>&1; then
-			local st
+
+	while IFS='|' read -r iface cfg_dev; do
+		[ -n "$iface" ] || continue
+		# Exclude interfaces belonging exclusively to internal non-WAN firewall zones
+		if [ -n "$LAN_ZONE_IFS" ] && in_word_list "$iface" "$LAN_ZONE_IFS" && ! in_word_list "$iface" "$WAN_ZONE_IFS"; then
+			continue
+		fi
+
+		local up=0 dev="$cfg_dev" ip4="" gw4="" ip6="" gw6="" has_def=0
+		if [ "$can_ubus" = "1" ]; then
+			local st parsed
 			st=$(ubus call "network.interface.${iface}" status 2>/dev/null || true)
 			if [ -n "$st" ]; then
-				echo "$st" | grep -q '"up"[[:space:]]*:[[:space:]]*true' && up=1
-				dev=$(echo "$st" | sed -n 's/.*"l3_device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
-				[ -n "$dev" ] || dev=$(echo "$st" | sed -n 's/.*"device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
-				ip=$(echo "$st" | sed -n 's/.*"address"[[:space:]]*:[[:space:]]*"\([0-9.]*\)".*/\1/p' | head -n 1)
-				gw=$(echo "$st" | sed -n 's/.*"nexthop"[[:space:]]*:[[:space:]]*"\([0-9.]*\)".*/\1/p' | head -n 1)
-				[ "$gw" = "0.0.0.0" ] && gw=""
+				parsed=$(parse_ubus_iface_json "$st")
+				IFS='|' read -r up dev ip4 gw4 ip6 gw6 has_def <<EOF_P
+$parsed
+EOF_P
+				[ -n "$dev" ] || dev="$cfg_dev"
 			fi
 		fi
-		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$iface" "$up" "$dev" "$gw" "$ip" "$tid" "$mark_hex" >> "$UPLINKS_STATE"
-		tid=$(( tid + 1 ))
-		[ "$tid" -gt 116 ] && break
-	done
+
+		# If firewall config exists and iface is not in any WAN zone, require a default route or WAN-like name
+		if [ -f "$FW_CFG" ] && ! in_word_list "$iface" "$WAN_ZONE_IFS"; then
+			if [ "$has_def" != "1" ]; then
+				case "$iface" in
+					wan*|wwan*|fm350*|modem*|usbwan*|lte*|5g*|wg*) ;;
+					*) continue ;;
+				esac
+			fi
+		else
+			case "$iface" in
+				guest*|iot*|dmz*|docker*)
+					in_word_list "$iface" "$WAN_ZONE_IFS" || continue
+					;;
+			esac
+		fi
+
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+			"$iface" "$up" "$dev" "$gw4" "$ip4" "$gw6" "$ip6" "$cfg_dev" >> "$raw_file"
+	done <<EOF_N
+$net_list
+EOF_N
+
+	# Merge <base>6 (e.g. wan6) into <base> when sharing l3_device or @<base>; assign slots 1..15
+	awk -F'\t' -v max_u="$MAX_UPLINKS" '
+	{
+		n++
+		if_name[n]=$1; if_up[n]=$2+0; if_dev[n]=$3; if_gw4[n]=$4; if_ip4[n]=$5
+		if_gw6[n]=$6; if_ip6[n]=$7; if_cdev[n]=$8; skip[n]=0
+		idx[$1]=n
+	}
+	END {
+		for (i = 1; i <= n; i++) {
+			nm = if_name[i]
+			base = ""
+			if (nm ~ /_6$/) { base = nm; sub(/_6$/, "", base) }
+			else if (nm ~ /6$/) { base = nm; sub(/6$/, "", base) }
+			if (base != "" && (base in idx)) {
+				bi = idx[base]
+				same_dev = (if_dev[i] != "" && if_dev[i] == if_dev[bi])
+				alias_dev = (if_cdev[i] == "@" base)
+				if (same_dev || alias_dev) {
+					if (if_up[i] == 1) if_up[bi] = 1
+					if (if_dev[bi] == "" && if_dev[i] != "") if_dev[bi] = if_dev[i]
+					if (if_gw6[bi] == "" && if_gw6[i] != "") if_gw6[bi] = if_gw6[i]
+					if (if_ip6[bi] == "" && if_ip6[i] != "") if_ip6[bi] = if_ip6[i]
+					skip[i] = 1
+				}
+			}
+		}
+		slot = 0
+		for (i = 1; i <= n; i++) {
+			if (skip[i]) continue
+			slot++
+			if (slot > max_u) break
+			tid = 100 + slot
+			mark = sprintf("0x%08x", slot * 1048576)
+			printf "%s\t%d\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", \
+				if_name[i], if_up[i], if_dev[i], if_gw4[i], if_ip4[i], tid, mark, if_gw6[i], if_ip6[i]
+		}
+	}
+	' "$raw_file" > "$UPLINKS_STATE"
+	rm -f "$raw_file" 2>/dev/null || true
 }
 
-# List rules pipe-delimited sorted by priority (non-whitespace delimiter preserves empty fields):
+# List rules pipe-delimited sorted by priority:
 # prio|sec|enabled|target|on_fail|proto|src|dst|dport|domains
 list_rules() {
 	[ -f "$CFG_FILE" ] || return 0
@@ -116,13 +339,12 @@ flush_accel() {
 		return 0
 	fi
 	if command -v nft >/dev/null 2>&1; then
-		# Flush fw4 flowtable if present so existing offloaded flows pick up new PBR marks
 		if nft list flowtable inet fw4 ft >/dev/null 2>&1; then
 			nft flush flowtable inet fw4 ft >/dev/null 2>&1 || true
 		fi
 	fi
 	if [ -x /etc/init.d/turboacc ]; then
-		/etc/init.d/turboacc reload >/dev/null 2>&1 || true
+		/etc/init.d/turboacc reload >/dev/null 2>&1 9>&- || true
 	fi
 	log "flushed flow offload acceleration tables after PBR update"
 }
@@ -130,13 +352,17 @@ flush_accel() {
 clear_ip_rules() {
 	[ -z "$SR" ] || return 0
 	command -v ip >/dev/null 2>&1 || return 0
-	local pref
+	local pref tid
 	for pref in $(ip -4 rule show | awk -F: '$1+0 >= 20100 && $1+0 <= 20199 {print $1}'); do
 		ip -4 rule del pref "$pref" 2>/dev/null || true
 	done
-	local tid=101
-	while [ "$tid" -le 116 ]; do
+	for pref in $(ip -6 rule show | awk -F: '$1+0 >= 20100 && $1+0 <= 20199 {print $1}'); do
+		ip -6 rule del pref "$pref" 2>/dev/null || true
+	done
+	tid=101
+	while [ "$tid" -le 115 ]; do
 		ip -4 route flush table "$tid" 2>/dev/null || true
+		ip -6 route flush table "$tid" 2>/dev/null || true
 		tid=$(( tid + 1 ))
 	done
 }
@@ -150,13 +376,82 @@ stop_pbr() {
 	[ -f "$DNSMASQ_OUT" ] && had_dns=1
 	rm -f "$NFT_OUT" "$DNSMASQ_OUT" 2>/dev/null || true
 	if [ -z "$SR" ] && [ "$had_dns" = "1" ] && [ -x /etc/init.d/dnsmasq ]; then
-		/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+		/etc/init.d/dnsmasq reload >/dev/null 2>&1 9>&- || true
+	fi
+}
+
+# Classify comma/space address list into pipe-separated: neg|macs|v4s|v6s|err
+classify_addr_list() {
+	printf '%s' "$1" | awk '
+	BEGIN { neg=0; macs=""; v4s=""; v6s=""; err=0 }
+	{
+		s=$0
+		gsub(/^[ \t]+|[ \t]+$/, "", s)
+		if (substr(s, 1, 1) == "!") {
+			neg=1
+			s=substr(s, 2)
+		}
+		gsub(/,/, " ", s)
+		n=split(s, arr, /[ \t]+/)
+		for (i=1; i<=n; i++) {
+			t=arr[i]
+			if (t == "") continue
+			if (index(t, "!") > 0) { err=1; continue }
+			lt=tolower(t)
+			if (lt ~ /^([0-9a-f][0-9a-f]:){5}[0-9a-f][0-9a-f]$/) {
+				macs = (macs != "" ? macs ", " : "") lt
+			} else if (lt ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) {
+				v4s = (v4s != "" ? v4s ", " : "") lt
+			} else if (index(lt, ":") > 0 && lt ~ /^[0-9a-f:]+(\/[0-9]+)?$/) {
+				v6s = (v6s != "" ? v6s ", " : "") lt
+			} else {
+				err=1
+			}
+		}
+		buckets = (macs != "" ? 1 : 0) + (v4s != "" ? 1 : 0) + (v6s != "" ? 1 : 0)
+		if (neg && buckets > 1) err=2
+		printf "%d|%s|%s|%s|%d\n", neg, macs, v4s, v6s, err
+	}'
+}
+
+build_in_cond() {
+	local cfg="$1"
+	if [ "$cfg" = "auto" ] || [ "$cfg" = "*" ]; then
+		local devs='"lo"'
+		local seen=" lo "
+		while IFS='|' read -r _if _up udev _rest; do
+			[ -n "$udev" ] || continue
+			case "$seen" in
+				*" ${udev} "*) continue ;;
+			esac
+			seen="${seen}${udev} "
+			devs="${devs}, \"${udev}\""
+		done <<EOF_D
+$(tr '\t' '|' < "$UPLINKS_STATE")
+EOF_D
+		printf 'iifname != { %s }' "$devs"
+		return 0
+	fi
+	local list="" cnt=0 tok
+	for tok in $(printf '%s' "$cfg" | tr ',' ' '); do
+		tok=$(printf '%s' "$tok" | tr -cd 'A-Za-z0-9._-')
+		[ -n "$tok" ] || continue
+		cnt=$(( cnt + 1 ))
+		list="${list:+${list}, }\"${tok}\""
+	done
+	if [ "$cnt" -le 0 ]; then
+		printf 'iifname "br-lan"'
+	elif [ "$cnt" -eq 1 ]; then
+		printf 'iifname %s' "$list"
+	else
+		printf 'iifname { %s }' "$list"
 	fi
 }
 
 apply_pbr() {
 	read_global
 	discover_uplinks
+	probe_dnsmasq_nftset
 	if [ "$ENABLED" != "1" ]; then
 		stop_pbr
 		return 0
@@ -164,26 +459,48 @@ apply_pbr() {
 
 	clear_ip_rules
 
-	# Build per-uplink routing tables & fwmark ip rules
+	local in_cond
+	in_cond=$(build_in_cond "$SRC_IFACES")
+
+	# Build per-uplink dual-stack routing tables, fwmark ip rules, and guarded ct mark restores
 	local pref="$RULE_PREF_BASE"
-	while IFS='|' read -r iface up dev gw ip tid mark_hex; do
+	local restore_rules=""
+	while IFS='|' read -r iface up dev gw4 ip4 tid mark_hex gw6 ip6; do
 		[ -n "$iface" ] || continue
+		if [ "$up" = "1" ] && [ -n "$mark_hex" ]; then
+			restore_rules="${restore_rules}		${in_cond} ct state established,related ct mark & ${MARK_MASK} == ${mark_hex} meta mark set meta mark & ${MARK_INV} | ${mark_hex} return
+"
+		fi
 		if [ "$up" = "1" ] && [ -n "$dev" ] && [ -z "$SR" ] && command -v ip >/dev/null 2>&1; then
-			# Keep local LAN routes intact inside custom table
-			ip -4 route show scope link | while IFS= read -r rline; do
-				ip -4 route replace $rline table "$tid" 2>/dev/null || true
-			done
-			if [ -n "$gw" ]; then
-				ip -4 route replace default via "$gw" dev "$dev" table "$tid" 2>/dev/null || true
-			else
-				ip -4 route replace default dev "$dev" table "$tid" 2>/dev/null || true
+			# IPv4 custom table (when IPv4 present or pure IPv4 uplink)
+			if [ -n "$ip4" ] || [ -n "$gw4" ] || [ -z "$ip6" ]; then
+				ip -4 route show | awk '$1 != "default" && $1 != "unreachable" && $1 != "blackhole" && $1 != "prohibit"' | while IFS= read -r rline; do
+					[ -n "$rline" ] && ip -4 route replace $rline table "$tid" 2>/dev/null || true
+				done
+				if [ -n "$gw4" ]; then
+					ip -4 route replace default via "$gw4" dev "$dev" table "$tid" 2>/dev/null || true
+				else
+					ip -4 route replace default dev "$dev" table "$tid" 2>/dev/null || true
+				fi
+				ip -4 rule add fwmark "${mark_hex}/${MARK_MASK}" lookup "$tid" pref "$pref" 2>/dev/null || true
 			fi
-			ip -4 rule add fwmark "${mark_hex}/0x0fff" lookup "$tid" pref "$pref" 2>/dev/null || true
+			# IPv6 custom table (when IPv6 address or gateway present)
+			if [ -n "$ip6" ] || [ -n "$gw6" ]; then
+				ip -6 route show | awk '$1 != "default" && $1 != "unreachable" && $1 != "blackhole" && $1 != "prohibit"' | while IFS= read -r r6line; do
+					[ -n "$r6line" ] && ip -6 route replace $r6line table "$tid" 2>/dev/null || true
+				done
+				if [ -n "$gw6" ]; then
+					ip -6 route replace default via "$gw6" dev "$dev" table "$tid" 2>/dev/null || true
+				else
+					ip -6 route replace default dev "$dev" table "$tid" 2>/dev/null || true
+				fi
+				ip -6 rule add fwmark "${mark_hex}/${MARK_MASK}" lookup "$tid" pref "$pref" 2>/dev/null || true
+			fi
 		fi
 		pref=$(( pref + 1 ))
-	done <<EOF
+	done <<EOF_U
 $(tr '\t' '|' < "$UPLINKS_STATE")
-EOF
+EOF_U
 
 	local set_defs=""
 	local preroute_rules=""
@@ -202,65 +519,171 @@ EOF
 
 		local verdict=""
 		if [ "$u_up" = "1" ] && [ -n "$u_mark" ]; then
-			verdict="meta mark set ${u_mark} ct mark set meta mark counter return"
+			verdict="meta mark set meta mark & ${MARK_INV} | ${u_mark} ct mark set ct mark & ${MARK_INV} | ${u_mark} counter return"
 		elif [ "$onf" = "strict" ]; then
 			verdict="counter drop"
 		else
-			# Target down and policy is fallback -> skip rule so traffic uses main default route
 			continue
 		fi
 
-		local cond=""
+		local s_neg=0 s_mac="" s_v4="" s_v6="" s_err=0
 		if [ -n "$src" ]; then
-			case "$src" in
-				*:*:*:*:*:*)
-					cond="${cond} ether saddr { $(echo "$src" | tr ' ' ',') }"
-					;;
-				*)
-					cond="${cond} ip saddr { $(echo "$src" | tr ' ' ',') }"
-					;;
-			esac
+			IFS='|' read -r s_neg s_mac s_v4 s_v6 s_err <<EOF_S
+$(classify_addr_list "$src")
+EOF_S
+			if [ "$s_err" != "0" ]; then
+				log "skipping rule ${sec}: invalid or mixed-negated src_addr"
+				continue
+			fi
 		fi
+
+		local d_neg=0 d_mac="" d_v4="" d_v6="" d_err=0
 		if [ -n "$dst" ]; then
-			cond="${cond} ip daddr { $(echo "$dst" | tr ' ' ',') }"
+			IFS='|' read -r d_neg d_mac d_v4 d_v6 d_err <<EOF_D2
+$(classify_addr_list "$dst")
+EOF_D2
+			if [ "$d_err" != "0" ] || [ -n "$d_mac" ]; then
+				log "skipping rule ${sec}: invalid or mixed-negated dst_addr"
+				continue
+			fi
 		fi
+
+		local safe_sec="" use_dom=0
 		if [ -n "$dom" ]; then
-			local safe_sec
-			safe_sec=$(echo "$sec" | tr -cd 'A-Za-z0-9_')
-			set_defs="${set_defs}	set dom_${safe_sec} {
+			if [ "$DNSMASQ_NFTSET" = "1" ]; then
+				use_dom=1
+				safe_sec=$(printf '%s' "$sec" | tr -cd 'A-Za-z0-9_')
+				set_defs="${set_defs}	set dom_${safe_sec} {
 		type ipv4_addr
 		flags timeout
 		timeout 1h
 	}
+	set dom6_${safe_sec} {
+		type ipv6_addr
+		flags timeout
+		timeout 1h
+	}
 "
-			cond="${cond} ip daddr @dom_${safe_sec}"
-			for d in $(echo "$dom" | tr ',' ' '); do
-				d=$(echo "$d" | tr -cd 'A-Za-z0-9.-')
-				[ -n "$d" ] && dns_lines="${dns_lines}nftset=/${d}/4#inet#zwrt_pbr#dom_${safe_sec}
+				local d
+				for d in $(printf '%s' "$dom" | tr ',' ' '); do
+					d=$(printf '%s' "$d" | tr -cd 'A-Za-z0-9.-')
+					[ -n "$d" ] && dns_lines="${dns_lines}nftset=/${d}/4#inet#zwrt_pbr#dom_${safe_sec},6#inet#zwrt_pbr#dom6_${safe_sec}
 "
-			done
-		fi
-		if [ -n "$dport" ]; then
-			local pset
-			pset=$(echo "$dport" | tr ' ' ',')
-			if [ "$proto" = "udp" ]; then
-				cond="${cond} udp dport { ${pset} }"
-			elif [ "$proto" = "tcp" ]; then
-				cond="${cond} tcp dport { ${pset} }"
+				done
 			else
-				cond="${cond} meta l4proto { tcp, udp } th dport { ${pset} }"
+				log "dnsmasq lacks nftset support; skipping domain match on rule ${sec}"
+				if [ -z "$src" ] && [ -z "$dst" ] && [ -z "$dport" ]; then
+					continue
+				fi
 			fi
-		elif [ "$proto" = "tcp" ] || [ "$proto" = "udp" ]; then
-			cond="${cond} meta l4proto ${proto}"
 		fi
 
-		[ -n "$cond" ] || continue
-		rule_cnt=$(( rule_cnt + 1 ))
-		preroute_rules="${preroute_rules}		iifname \"br-lan\"${cond} ${verdict} comment \"pbr:${sec}\"
+		local l4_cond=""
+		if [ -n "$dport" ]; then
+			local dp_op="" dp_raw="$dport" pset
+			case "$dp_raw" in
+				!*) dp_op="!= "; dp_raw="${dp_raw#!}" ;;
+			esac
+			pset=$(printf '%s' "$dp_raw" | tr ',' ' ' | awk '{out=""; for(i=1;i<=NF;i++) out=(out!=""?out", ":"")$i; print out}')
+			if [ -n "$pset" ]; then
+				if [ "$proto" = "udp" ]; then
+					l4_cond=" udp dport ${dp_op}{ ${pset} }"
+				elif [ "$proto" = "tcp" ]; then
+					l4_cond=" tcp dport ${dp_op}{ ${pset} }"
+				else
+					l4_cond=" meta l4proto { tcp, udp } th dport ${dp_op}{ ${pset} }"
+				fi
+			fi
+		elif [ "$proto" = "tcp" ] || [ "$proto" = "udp" ]; then
+			l4_cond=" meta l4proto ${proto}"
+		fi
+
+		local s_op="" d_op=""
+		[ "$s_neg" = "1" ] && s_op="!= "
+		[ "$d_neg" = "1" ] && d_op="!= "
+
+		local has_src=0 has_dst=0 emitted=0
+		[ -n "$s_mac" ] || [ -n "$s_v4" ] || [ -n "$s_v6" ] && has_src=1
+		[ -n "$d_v4" ] || [ -n "$d_v6" ] || [ "$use_dom" = "1" ] && has_dst=1
+
+		local c_dv4="" c_dv6=""
+		[ -n "$d_v4" ] && c_dv4="${c_dv4} ip daddr ${d_op}{ ${d_v4} }"
+		[ "$use_dom" = "1" ] && c_dv4="${c_dv4} ip daddr @dom_${safe_sec}"
+		[ -n "$d_v6" ] && c_dv6="${c_dv6} ip6 daddr ${d_op}{ ${d_v6} }"
+		[ "$use_dom" = "1" ] && c_dv6="${c_dv6} ip6 daddr @dom6_${safe_sec}"
+
+		# 1. Source MAC rules
+		if [ -n "$s_mac" ]; then
+			if [ "$has_dst" = "0" ]; then
+				preroute_rules="${preroute_rules}		${in_cond} ether saddr ${s_op}{ ${s_mac} }${l4_cond} ${verdict} comment \"pbr:${sec}\"
 "
-	done <<EOF
+				emitted=1
+			else
+				if [ -n "$c_dv4" ]; then
+					preroute_rules="${preroute_rules}		${in_cond} ether saddr ${s_op}{ ${s_mac} }${c_dv4}${l4_cond} ${verdict} comment \"pbr:${sec}\"
+"
+					emitted=1
+				fi
+				if [ -n "$c_dv6" ]; then
+					preroute_rules="${preroute_rules}		${in_cond} ether saddr ${s_op}{ ${s_mac} }${c_dv6}${l4_cond} ${verdict} comment \"pbr:${sec}\"
+"
+					emitted=1
+				fi
+			fi
+		fi
+
+		# 2. Source IPv4 rules
+		if [ -n "$s_v4" ]; then
+			if [ "$has_dst" = "0" ]; then
+				preroute_rules="${preroute_rules}		${in_cond} ip saddr ${s_op}{ ${s_v4} }${l4_cond} ${verdict} comment \"pbr:${sec}\"
+"
+				emitted=1
+			elif [ -n "$c_dv4" ]; then
+				preroute_rules="${preroute_rules}		${in_cond} ip saddr ${s_op}{ ${s_v4} }${c_dv4}${l4_cond} ${verdict} comment \"pbr:${sec}\"
+"
+				emitted=1
+			fi
+		fi
+
+		# 3. Source IPv6 rules
+		if [ -n "$s_v6" ]; then
+			if [ "$has_dst" = "0" ]; then
+				preroute_rules="${preroute_rules}		${in_cond} ip6 saddr ${s_op}{ ${s_v6} }${l4_cond} ${verdict} comment \"pbr:${sec}\"
+"
+				emitted=1
+			elif [ -n "$c_dv6" ]; then
+				preroute_rules="${preroute_rules}		${in_cond} ip6 saddr ${s_op}{ ${s_v6} }${c_dv6}${l4_cond} ${verdict} comment \"pbr:${sec}\"
+"
+				emitted=1
+			fi
+		fi
+
+		# 4. No source address specified
+		if [ "$has_src" = "0" ]; then
+			if [ "$has_dst" = "0" ]; then
+				if [ -n "$l4_cond" ]; then
+					preroute_rules="${preroute_rules}		${in_cond}${l4_cond} ${verdict} comment \"pbr:${sec}\"
+"
+					emitted=1
+				fi
+			else
+				if [ -n "$c_dv4" ]; then
+					preroute_rules="${preroute_rules}		${in_cond}${c_dv4}${l4_cond} ${verdict} comment \"pbr:${sec}\"
+"
+					emitted=1
+				fi
+				if [ -n "$c_dv6" ]; then
+					preroute_rules="${preroute_rules}		${in_cond}${c_dv6}${l4_cond} ${verdict} comment \"pbr:${sec}\"
+"
+					emitted=1
+				fi
+			fi
+		fi
+
+		[ "$emitted" = "1" ] && rule_cnt=$(( rule_cnt + 1 ))
+	done <<EOF_R
 $(list_rules)
-EOF
+EOF_R
 
 	{
 		echo "table inet zwrt_pbr"
@@ -269,19 +692,20 @@ EOF
 		printf '%s' "$set_defs"
 		echo "	chain prerouting {"
 		echo "		type filter hook prerouting priority mangle - 5; policy accept;"
-		echo "		ct state established,related ct mark != 0 meta mark set ct mark return"
+		printf '%s' "$restore_rules"
 		echo "		ip daddr { 10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 } return"
+		echo "		ip6 daddr { ::1/128, fc00::/7, fe80::/10, ff00::/8 } return"
 		printf '%s' "$preroute_rules"
 		echo "	}"
 		echo "}"
 	} > "$NFT_OUT"
 
-	if [ -n "$dns_lines" ]; then
+	if [ -n "$dns_lines" ] && [ "$DNSMASQ_NFTSET" = "1" ]; then
 		printf '%s' "$dns_lines" > "$DNSMASQ_OUT"
-		[ -z "$SR" ] && [ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+		[ -z "$SR" ] && [ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 9>&- || true
 	elif [ -f "$DNSMASQ_OUT" ]; then
 		rm -f "$DNSMASQ_OUT"
-		[ -z "$SR" ] && [ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+		[ -z "$SR" ] && [ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 9>&- || true
 	fi
 
 	if [ -z "$SR" ] && command -v nft >/dev/null 2>&1; then
@@ -295,9 +719,9 @@ EOF
 }
 
 case "${1:-apply}" in
-	apply) apply_pbr ;;
-	stop) stop_pbr ;;
-	flush) flush_accel ;;
+	apply) acquire_lock; apply_pbr ;;
+	stop) acquire_lock; stop_pbr ;;
+	flush) acquire_lock; flush_accel ;;
 	discover) discover_uplinks; cat "$UPLINKS_STATE" ;;
 	*) echo "Usage: $0 {apply|stop|flush|discover}" >&2; exit 2 ;;
 esac

@@ -10,7 +10,7 @@
  */
 
 var callState = rpc.declare({ object: 'luci.zwrt_pbr', method: 'state', expect: {} });
-var callSaveGlobal = rpc.declare({ object: 'luci.zwrt_pbr', method: 'save_global', params: [ 'enabled', 'auto_flush_accel', 'default_on_fail' ], expect: {} });
+var callSaveGlobal = rpc.declare({ object: 'luci.zwrt_pbr', method: 'save_global', params: [ 'enabled', 'auto_flush_accel', 'default_on_fail', 'src_ifaces' ], expect: {} });
 var callSaveRule = rpc.declare({ object: 'luci.zwrt_pbr', method: 'save_rule', params: [ 'section', 'name', 'enabled', 'priority', 'target', 'on_fail', 'proto', 'src_addr', 'dst_addr', 'dst_port', 'domains' ], expect: {} });
 var callToggleRule = rpc.declare({ object: 'luci.zwrt_pbr', method: 'toggle_rule', params: [ 'section', 'enabled' ], expect: {} });
 var callDeleteRule = rpc.declare({ object: 'luci.zwrt_pbr', method: 'delete_rule', params: [ 'section' ], expect: {} });
@@ -440,7 +440,7 @@ return view.extend({
 			var link = document.createElement('link');
 			link.id = 'zwrt-pbr-css';
 			link.rel = 'stylesheet';
-			link.href = L.resource('view/zwrt-pbr/overview.css') + '?v=1.1.0';
+			link.href = L.resource('view/zwrt-pbr/overview.css') + '?v=1.2.0';
 			document.head.appendChild(link);
 		}
 
@@ -448,6 +448,7 @@ return view.extend({
 		var lastTrace = null;
 		var root = E('div', { 'class': 'zp-page' });
 		var uplinkHost = E('section', { 'class': 'zp-uplinks' });
+		var dnsWarnHost = E('div', { 'class': 'zp-trace-res is-warn', 'hidden': 'hidden' }, '');
 		var sankeyHost = E('section', { 'class': 'zp-card zp-sankey-card' });
 		var ruleHost = E('section', { 'class': 'zp-rules' });
 		var traceOut = E('div', { 'class': 'zp-trace-res', 'hidden': 'hidden' }, '');
@@ -490,10 +491,10 @@ return view.extend({
 				E('option', { 'value': 'tcp', 'selected': r.proto === 'tcp' ? 'selected' : null }, '仅 TCP'),
 				E('option', { 'value': 'udp', 'selected': r.proto === 'udp' ? 'selected' : null }, '仅 UDP')
 			]);
-			var srcInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': r.src_addr, 'placeholder': '源 IP/CIDR 或 MAC（如 192.168.10.20 或 aa:bb:cc:dd:ee:01）' });
-			var dstInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': r.dst_addr, 'placeholder': '目标 IP/CIDR（如 1.1.1.1, 8.8.8.0/24）' });
-			var portInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': r.dst_port, 'placeholder': '目标端口或范围（如 443, 8000-8090）' });
-			var domInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': r.domains, 'placeholder': '目标域名（逗号分隔，走 dnsmasq nftset，如 example.com）' });
+			var srcInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': r.src_addr, 'placeholder': '源 IPv4/IPv6/CIDR 或 MAC，前置 ! 排除（如 192.168.10.20, 240e::/32, aa:bb:cc:dd:ee:01）' });
+			var dstInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': r.dst_addr, 'placeholder': '目标 IPv4/IPv6/CIDR，前置 ! 排除（如 1.1.1.1, 2606:4700::/32）' });
+			var portInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': r.dst_port, 'placeholder': '目标端口或范围，前置 ! 排除（如 443, 8000-8090）' });
+			var domInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': r.domains, 'placeholder': '目标域名（逗号分隔，双栈 dnsmasq nftset，如 example.com）' });
 			var msgEl = E('div', { 'class': 'zp-msg' }, '');
 
 			var saveBtn = E('button', {
@@ -560,8 +561,17 @@ return view.extend({
 
 		var enCb = E('input', { 'type': 'checkbox', 'checked': state.global && state.global.enabled ? 'checked' : null });
 		var flCb = E('input', { 'type': 'checkbox', 'checked': !(state.global && state.global.auto_flush_accel === false) ? 'checked' : null });
+		var curSrcIf = (state.global && state.global.src_ifaces) || 'br-lan';
+		var srcIfOpts = [
+			E('option', { 'value': 'br-lan', 'selected': curSrcIf === 'br-lan' ? 'selected' : null }, '入站：仅 br-lan'),
+			E('option', { 'value': 'auto', 'selected': (curSrcIf === 'auto' || curSrcIf === '*') ? 'selected' : null }, '入站：自动全内网/VLAN/VPN (auto)')
+		];
+		if (curSrcIf !== 'br-lan' && curSrcIf !== 'auto' && curSrcIf !== '*') {
+			srcIfOpts.push(E('option', { 'value': curSrcIf, 'selected': 'selected' }, '入站：' + curSrcIf));
+		}
+		var srcIfSel = E('select', { 'class': 'cbi-input-select', 'aria-label': '策略路由入站接口范围' }, srcIfOpts);
 		function saveGlob() {
-			callSaveGlobal(!!enCb.checked, !!flCb.checked, (state.global && state.global.default_on_fail) || 'fallback').then(function() {
+			callSaveGlobal(!!enCb.checked, !!flCb.checked, (state.global && state.global.default_on_fail) || 'fallback', srcIfSel.value || 'br-lan').then(function() {
 				clearTrace();
 				if (window.zwToast) window.zwToast(enCb.checked ? '策略路由引擎已启用' : '策略路由引擎已停用', 'ok');
 				reload();
@@ -569,15 +579,17 @@ return view.extend({
 		}
 		enCb.addEventListener('change', saveGlob);
 		flCb.addEventListener('change', saveGlob);
+		srcIfSel.addEventListener('change', saveGlob);
 
 		var header = E('header', { 'class': 'zp-hero' }, [
 			E('div', {}, [
 				E('h2', {}, '多出口策略路由与分流诊断'),
-				E('p', {}, '自动发现有线 WAN / 5G FM350 / USB 共享出口，基于 nftables fwmark + ip rule 精细分流，改规则自动刷新 TurboACC 流表。')
+				E('p', {}, '自动发现双栈有线 WAN / 5G FM350 / USB 共享出口，位掩码安全 fwmark (0x00f00000) + ip -4/-6 rule 精细分流，改规则自动刷新 TurboACC 流表。')
 			]),
 			E('div', { 'class': 'zp-acts' }, [
 				E('label', { 'class': 'cbi-checkbox' }, [ enCb, E('span', {}, '启用策略路由') ]),
 				E('label', { 'class': 'cbi-checkbox' }, [ flCb, E('span', {}, '变更自动清流表') ]),
+				srcIfSel,
 				E('button', {
 					'type': 'button',
 					'class': 'btn',
@@ -602,8 +614,8 @@ return view.extend({
 		]);
 
 		// Interactive Trace Sandbox
-		var tSrc = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': '源 IP（如 192.168.10.20）', 'value': '192.168.10.20' });
-		var tDst = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': '目标 IP 或域名（如 1.1.1.1 / example.com）', 'value': '1.1.1.1' });
+		var tSrc = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': '源 IPv4 / IPv6 / MAC（如 192.168.10.20 或 240e::10）', 'value': '192.168.10.20' });
+		var tDst = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': '目标 IPv4 / IPv6 或域名（如 1.1.1.1 / example.com）', 'value': '1.1.1.1' });
 		var tProto = E('select', { 'class': 'cbi-input-select' }, [
 			E('option', { 'value': 'tcp' }, 'TCP'),
 			E('option', { 'value': 'udp' }, 'UDP')
@@ -734,15 +746,27 @@ return view.extend({
 		function paint() {
 			uplinkHost.innerHTML = '';
 			(state.uplinks || []).forEach(function(u) {
+				var v6Meta = (u.ip6 || u.gateway6)
+					? E('div', { 'class': 'zp-u-meta' }, 'IPv6: ' + (u.ip6 || '--') + (u.gateway6 ? (' · GW6: ' + u.gateway6) : ''))
+					: '';
 				uplinkHost.appendChild(E('div', { 'class': 'zp-uplink' + (u.up ? ' is-up' : ' is-down') }, [
 					E('div', { 'class': 'zp-u-top' }, [
 						E('strong', {}, u.iface.toUpperCase()),
 						E('span', { 'class': 'zp-pill ' + (u.up ? 'is-ok' : 'is-bad') }, u.up ? '在线' : '离线')
 					]),
-					E('div', { 'class': 'zp-u-meta' }, (u.device || '--') + ' · 表 #' + u.table + ' · mark ' + u.mark),
-					E('div', { 'class': 'zp-u-meta' }, 'IP: ' + (u.ip || '--') + (u.gateway ? (' · GW: ' + u.gateway) : ''))
+					E('div', { 'class': 'zp-u-meta' }, (u.device || '--') + ' · 表 #' + u.table + ' · mark ' + u.mark + '/' + (u.mark_mask || '0x00f00000')),
+					E('div', { 'class': 'zp-u-meta' }, 'IPv4: ' + (u.ip || '--') + (u.gateway ? (' · GW: ' + u.gateway) : '')),
+					v6Meta
 				]));
 			});
+
+			var hasDomRule = (state.rules || []).some(function(r) { return r && r.enabled && r.domains; });
+			if (state.dnsmasq_nftset_supported === false && hasDomRule) {
+				dnsWarnHost.hidden = false;
+				dnsWarnHost.textContent = '当前系统的 dnsmasq 未编译 nftset 支持：域名分流规则已自动跳过（防止破坏局域网 DNS）；如需域名分流请安装 dnsmasq-full。';
+			} else {
+				dnsWarnHost.hidden = true;
+			}
 
 			paintSankey();
 
@@ -781,6 +805,7 @@ return view.extend({
 
 		root.appendChild(header);
 		root.appendChild(uplinkHost);
+		root.appendChild(dnsWarnHost);
 		root.appendChild(sankeyHost);
 		root.appendChild(traceCard);
 		root.appendChild(ruleHost);

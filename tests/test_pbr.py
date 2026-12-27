@@ -19,7 +19,7 @@ class ZwrtPbrTests(unittest.TestCase):
     def test_package_layout_contracts_and_syntax(self):
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("PKG_NAME:=luci-app-zwrt-pbr", makefile)
-        self.assertIn("PKG_VERSION:=1.1.0", makefile)
+        self.assertIn("PKG_VERSION:=1.2.0", makefile)
         self.assertIn("PKGARCH:=all", makefile)
         self.assertNotIn("$$f", makefile)
 
@@ -37,16 +37,24 @@ class ZwrtPbrTests(unittest.TestCase):
         uc = (ROOT / "root/usr/share/rpcd/ucode/zwrt-pbr.uc").read_text(encoding="utf-8")
         self.assertNotIn("(?:", uc)
         self.assertNotIn("/\\x00/", uc)
-        self.assertIn("version: '1.1.0'", uc)
+        self.assertIn("version: '1.2.0'", uc)
         self.assertIn("readNftCounters", uc)
         self.assertIn("hits_packets", uc)
+        self.assertIn("ip6MatchesSpec", uc)
+        self.assertIn("dnsmasq_nftset_supported", uc)
         self.assertIn("type(parsed) != 'object'", uc, "must guard primitive JSON from nft -j")
         self.assertIn("pk == pk", uc, "must guard NaN counter values in ucode")
 
         ov_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-pbr/overview.js").read_text(encoding="utf-8")
-        for tok in ("?v=1.1.0", "computeSankeyLayout", "zp-sankey-card", "清除追踪高亮", 'overflow="hidden"'):
+        for tok in ("?v=1.2.0", "computeSankeyLayout", "zp-sankey-card", "清除追踪高亮", 'overflow="hidden"', "src_ifaces"):
             self.assertIn(tok, ov_js)
         self.assertIn("clearTrace()", ov_js, "rule/global mutations must clear stale lastTrace")
+
+        pbr_sh = (ROOT / "root/usr/sbin/zwrt-pbr").read_text(encoding="utf-8")
+        self.assertIn("0x00f00000", pbr_sh)
+        self.assertIn("0xff0fffff", pbr_sh)
+        self.assertIn("flock", pbr_sh)
+        self.assertIn("9>&-", pbr_sh)
 
         if NODE:
             js = subprocess.run(
@@ -99,13 +107,13 @@ class ZwrtPbrTests(unittest.TestCase):
             (sr / "etc/config").mkdir(parents=True)
             (sr / "tmp").mkdir(parents=True)
             (sr / "tmp/mock-uplinks").write_text(
-                "wan\t1\teth1\t192.168.1.1\t192.168.1.2\t101\t0x65\n"
-                "fm350\t1\teth2\t\t10.10.10.2\t102\t0x66\n"
-                "usbwan\t0\tusb0\t\t\t103\t0x67\n",
+                "wan\t1\teth1\t192.168.1.1\t192.168.1.2\t101\t0x00100000\tfe80::1\t240e:390::2\n"
+                "fm350\t1\teth2\t\t10.10.10.2\t102\t0x00200000\t\t240e:391::2\n"
+                "usbwan\t0\tusb0\t\t\t103\t0x00300000\t\t\n",
                 encoding="utf-8",
             )
             (sr / "etc/config/zwrt_pbr").write_text(
-                "config global 'main'\n\toption enabled '1'\n\toption auto_flush_accel '1'\n"
+                "config global 'main'\n\toption enabled '1'\n\toption auto_flush_accel '1'\n\toption src_ifaces 'br-lan'\n"
                 "config rule 'r_tv'\n\toption enabled '1'\n\toption priority '10'\n\toption target 'wan'\n"
                 "\toption on_fail 'fallback'\n\toption proto 'any'\n\toption src_addr '192.168.10.20'\n"
                 "config rule 'r_dom'\n\toption enabled '1'\n\toption priority '20'\n\toption target 'fm350'\n"
@@ -119,13 +127,95 @@ class ZwrtPbrTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
 
             nft = (sr / "tmp/zwrt-pbr.nft").read_text(encoding="utf-8")
-            self.assertIn("meta mark set 0x65", nft)
-            self.assertIn("ip daddr @dom_r_dom tcp dport { 443 } meta mark set 0x66", nft)
+            self.assertIn("meta mark set meta mark & 0xff0fffff | 0x00100000 ct mark set ct mark & 0xff0fffff | 0x00100000", nft)
+            self.assertIn('iifname "br-lan" ct state established,related ct mark & 0x00f00000 == 0x00100000 meta mark set meta mark & 0xff0fffff | 0x00100000 return', nft)
+            self.assertIn("ip6 daddr { ::1/128, fc00::/7, fe80::/10, ff00::/8 } return", nft)
+            self.assertIn("ip daddr @dom_r_dom tcp dport { 443 } meta mark set meta mark & 0xff0fffff | 0x00200000", nft)
+            self.assertIn("ip6 daddr @dom6_r_dom tcp dport { 443 } meta mark set meta mark & 0xff0fffff | 0x00200000", nft)
             self.assertIn('ip saddr { 192.168.10.99 } counter drop comment "pbr:r_strict"', nft)
 
             dns = (sr / "tmp/dnsmasq.d/95-zwrt-pbr.conf").read_text(encoding="utf-8")
-            self.assertIn("nftset=/example.com/4#inet#zwrt_pbr#dom_r_dom", dns)
+            self.assertIn("nftset=/example.com/4#inet#zwrt_pbr#dom_r_dom,6#inet#zwrt_pbr#dom6_r_dom", dns)
             self.assertTrue((sr / "tmp/zwrt-pbr-flushed").is_file())
+
+    def test_v120_dualstack_src_ifaces_negation_dnsmasq_probe_and_wan6_merge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            (sr / "etc/config").mkdir(parents=True)
+            (sr / "tmp").mkdir(parents=True)
+            # 1. Mixed positive MAC+v4+v6, single-family negation, auto src_ifaces, and dnsmasq lacking nftset
+            (sr / "tmp/mock-uplinks").write_text(
+                "wan\t1\teth1\t192.168.1.1\t192.168.1.2\t101\t0x00100000\tfe80::1\t240e:390::2\n"
+                "fm350\t1\teth2\t\t10.10.10.2\t102\t0x00200000\t\t\n",
+                encoding="utf-8",
+            )
+            (sr / "tmp/mock-dnsmasq-ver").write_text("Dnsmasq version 2.90\nCompile time options: IPv6 GNU-getopt no-DBus no-nftset\n", encoding="utf-8")
+            (sr / "etc/config/zwrt_pbr").write_text(
+                "config global 'main'\n\toption enabled '1'\n\toption auto_flush_accel '1'\n\toption src_ifaces 'auto'\n"
+                "config rule 'r_mix'\n\toption enabled '1'\n\toption priority '10'\n\toption target 'wan'\n"
+                "\toption on_fail 'fallback'\n\toption proto 'any'\n\toption src_addr 'aa:bb:cc:dd:ee:01, 192.168.10.20, 240e:390::10'\n"
+                "config rule 'r_neg'\n\toption enabled '1'\n\toption priority '20'\n\toption target 'fm350'\n"
+                "\toption on_fail 'fallback'\n\toption proto 'any'\n\toption src_addr '!192.168.10.50'\n"
+                "config rule 'r_dom_skip'\n\toption enabled '1'\n\toption priority '30'\n\toption target 'wan'\n"
+                "\toption on_fail 'fallback'\n\toption proto 'any'\n\toption domains 'example.com'\n",
+                encoding="utf-8",
+            )
+            env = dict(os.environ, ZWRT_PBR_SYSROOT=str(sr))
+            res = subprocess.run(["sh", str(ROOT / "root/usr/sbin/zwrt-pbr"), "apply"], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+            nft = (sr / "tmp/zwrt-pbr.nft").read_text(encoding="utf-8")
+            self.assertIn('iifname != { "lo", "eth1", "eth2" }', nft)
+            self.assertIn('ether saddr { aa:bb:cc:dd:ee:01 }', nft)
+            self.assertIn('ip saddr { 192.168.10.20 }', nft)
+            self.assertIn('ip6 saddr { 240e:390::10 }', nft)
+            self.assertIn('ip saddr != { 192.168.10.50 }', nft)
+            self.assertFalse((sr / "tmp/dnsmasq.d/95-zwrt-pbr.conf").exists(), "must not write nftset config when dnsmasq lacks nftset")
+            self.assertEqual((sr / "tmp/zwrt-pbr-dnsmasq-cap").read_text(encoding="utf-8").strip(), "0")
+
+            # 2. Review Focus #2: discover_uplinks filters internal guest VLAN & merges offline wan + online wan6 sharing eth1
+            (sr / "tmp/mock-uplinks").unlink()
+            (sr / "etc/config/network").write_text(
+                "config interface 'loopback'\n\toption device 'lo'\n"
+                "config interface 'lan'\n\toption device 'br-lan'\n"
+                "config interface 'guest'\n\toption device 'br-guest'\n"
+                "config interface 'wan'\n\toption device 'eth1'\n"
+                "config interface 'wan6'\n\toption device 'eth1'\n"
+                "config interface 'fm350'\n\toption device 'eth2'\n",
+                encoding="utf-8",
+            )
+            (sr / "etc/config/firewall").write_text(
+                "config zone\n\toption name 'lan'\n\tlist network 'lan'\n\tlist network 'guest'\n"
+                "config zone\n\toption name 'wan'\n\toption masq '1'\n\tlist network 'wan'\n\tlist network 'wan6'\n\tlist network 'fm350'\n",
+                encoding="utf-8",
+            )
+            mock_bin = sr / "mock-bin"
+            mock_bin.mkdir()
+            ubus_mock = mock_bin / "ubus"
+            ubus_mock.write_text(
+                "#!/bin/sh\n"
+                "case \"$2\" in\n"
+                "  network.interface.wan) echo '{\"up\":false,\"l3_device\":\"eth1\"}' ;;\n"
+                "  network.interface.wan6) echo '{\"up\":true,\"l3_device\":\"eth1\",\"ipv6-address\":[{\"address\":\"240e:390::2\",\"mask\":64}],\"route\":[{\"target\":\"::\",\"mask\":0,\"nexthop\":\"fe80::1\"}]}' ;;\n"
+                "  network.interface.fm350) echo '{\"up\":true,\"l3_device\":\"eth2\",\"ipv4-address\":[{\"address\":\"10.10.10.2\",\"mask\":24}],\"route\":[{\"target\":\"0.0.0.0\",\"mask\":0,\"nexthop\":\"10.10.10.1\"}]}' ;;\n"
+                "  *) echo '{\"up\":false}' ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            os.chmod(ubus_mock, 0o755)
+            disc_env = dict(os.environ, ZWRT_PBR_SYSROOT=str(sr), ZWRT_PBR_ALLOW_MOCK_UBUS="1", PATH=f"{mock_bin}:{os.environ.get('PATH', '')}")
+            r_disc = subprocess.run(["sh", str(ROOT / "root/usr/sbin/zwrt-pbr"), "discover"], env=disc_env, capture_output=True, text=True)
+            self.assertEqual(r_disc.returncode, 0, r_disc.stderr + r_disc.stdout)
+            rows = [ln.split("\t") for ln in r_disc.stdout.strip().splitlines() if ln.strip()]
+            by_if = {row[0]: row for row in rows}
+            self.assertNotIn("guest", by_if, "internal lan-zone guest interface must not be discovered as uplink")
+            self.assertNotIn("wan6", by_if, "wan6 sharing eth1 must merge into wan dual-stack slot")
+            self.assertIn("wan", by_if)
+            self.assertEqual(by_if["wan"][1], "1", "merged wan slot must be up when wan6 is up")
+            self.assertEqual(by_if["wan"][5], "101")
+            self.assertEqual(by_if["wan"][6], "0x00100000")
+            self.assertEqual(by_if["wan"][7], "fe80::1")
+            self.assertEqual(by_if["wan"][8], "240e:390::2")
 
     @unittest.skipUnless(UCODE, "ucode runtime required")
     def test_ucode_rpcd_state_save_and_trace_engine(self):
@@ -171,15 +261,17 @@ export function cursor() {
             sr = root / "sr"
             (sr / "tmp").mkdir(parents=True)
             (sr / "tmp/mock-uplinks").write_text(
-                "wan\t1\teth1\t192.168.1.1\t192.168.1.2\t101\t0x65\n"
-                "fm350\t1\teth2\t\t10.10.10.2\t102\t0x66\n"
-                "usbwan\t0\tusb0\t\t\t103\t0x67\n",
+                "wan\t1\teth1\t192.168.1.1\t192.168.1.2\t101\t0x00100000\tfe80::1\t240e:390::2\n"
+                "fm350\t1\teth2\t\t10.10.10.2\t102\t0x00200000\t\t240e:391::2\n"
+                "usbwan\t0\tusb0\t\t\t103\t0x00300000\t\t\n",
                 encoding="utf-8",
             )
             (sr / "tmp/mock-nft-json").write_text(
                 json.dumps({
                     "nftables": [
                         {"metainfo": {"version": "1.0.9"}},
+                        {"set": {"family": "inet", "table": "zwrt_pbr", "name": "dom_r1", "type": "ipv4_addr", "elem": ["140.82.114.4", {"elem": {"val": "140.82.112.3", "timeout": 3600}}]}},
+                        {"set": {"family": "inet", "table": "zwrt_pbr", "name": "dom6_r1", "type": "ipv6_addr", "elem": ["2606:50c0:8000::153"]}},
                         {"rule": {"family": "inet", "table": "zwrt_pbr", "chain": "prerouting", "comment": "pbr:r1", "expr": [{"counter": {"packets": 42, "bytes": 3200}}]}},
                         {"rule": {"family": "inet", "table": "zwrt_pbr", "chain": "prerouting", "comment": "pbr:r2", "expr": [{"counter": {"packets": 7, "bytes": 420}}]}},
                     ]
@@ -193,9 +285,19 @@ let fn = loadfile('{ROOT / "root/usr/share/rpcd/ucode/zwrt-pbr.uc"}', {{ raw_mod
 let m = fn()['luci.zwrt_pbr'];
 let st = m.state.call();
 let t1 = m.trace.call({{ args: {{ src_ip: '192.168.10.50', dst: 'api.github.com', proto: 'tcp', dport: 443 }} }});
+let t1_ip = m.trace.call({{ args: {{ src_ip: '192.168.10.50', dst: '140.82.112.3', proto: 'tcp', dport: 443 }} }});
 let t2 = m.trace.call({{ args: {{ src_ip: '192.168.10.99', dst: '1.1.1.1', proto: 'udp', dport: 53 }} }});
 let t3 = m.trace.call({{ args: {{ src_ip: '192.168.10.50', dst: '223.5.5.5', proto: 'udp', dport: 53 }} }});
-print(sprintf('%J\\n', {{ st, t1, t2, t3 }}));
+let sg_bad = m.save_global.call({{ args: {{ enabled: true, auto_flush_accel: true, default_on_fail: 'fallback', src_ifaces: 'br-lan;id' }} }});
+let sg_ok = m.save_global.call({{ args: {{ enabled: true, auto_flush_accel: true, default_on_fail: 'fallback', src_ifaces: 'auto' }} }});
+let sr_bad_neg = m.save_rule.call({{ args: {{ section: 'rb1', name: 'BadNeg', enabled: true, priority: 30, target: 'wan', on_fail: 'fallback', proto: 'any', src_addr: '!192.168.10.1, aa:bb:cc:dd:ee:01', dst_addr: '', dst_port: '', domains: '' }} }});
+let sr_bad_fam = m.save_rule.call({{ args: {{ section: 'rb2', name: 'BadFam', enabled: true, priority: 31, target: 'wan', on_fail: 'fallback', proto: 'any', src_addr: '192.168.10.1', dst_addr: '240e::1', dst_port: '', domains: '' }} }});
+let sr_v6 = m.save_rule.call({{ args: {{ section: 'r6', name: 'IPv6 CIDR', enabled: true, priority: 5, target: 'wan', on_fail: 'fallback', proto: 'any', src_addr: '240e:390::/32', dst_addr: '', dst_port: '', domains: '' }} }});
+let sr_mac = m.save_rule.call({{ args: {{ section: 'rmac', name: 'Multi MAC', enabled: true, priority: 6, target: 'fm350', on_fail: 'fallback', proto: 'any', src_addr: 'aa:bb:cc:dd:ee:01, aa:bb:cc:dd:ee:02', dst_addr: '', dst_port: '', domains: '' }} }});
+let t_v6_hit = m.trace.call({{ args: {{ src_ip: '240e:390:0:1::5', dst: '2606:4700:4700::1111', proto: 'tcp', dport: 443 }} }});
+let t_v6_miss = m.trace.call({{ args: {{ src_ip: '240e:391::1', dst: '2606:4700:4700::1111', proto: 'tcp', dport: 443 }} }});
+let t_mac = m.trace.call({{ args: {{ src_ip: 'AA:BB:CC:DD:EE:02', dst: '1.1.1.1', proto: 'tcp', dport: 443 }} }});
+print(sprintf('%J\\n', {{ st, t1, t1_ip, t2, t3, sg_bad, sg_ok, sr_bad_neg, sr_bad_fam, sr_v6, sr_mac, t_v6_hit, t_v6_miss, t_mac }}));
 """,
                 encoding="utf-8",
             )
@@ -207,7 +309,9 @@ print(sprintf('%J\\n', {{ st, t1, t2, t3 }}));
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             out = json.loads(res.stdout)
             self.assertTrue(out["st"]["ok"])
-            self.assertEqual(out["st"]["version"], "1.1.0")
+            self.assertEqual(out["st"]["version"], "1.2.0")
+            self.assertEqual(out["st"]["uplinks"][0]["ip6"], "240e:390::2")
+            self.assertEqual(out["st"]["uplinks"][0]["mark_mask"], "0x00f00000")
             by_sec = {r["section"]: r for r in out["st"]["rules"]}
             self.assertEqual(by_sec["r1"]["hits_packets"], 42)
             self.assertEqual(by_sec["r1"]["hits_bytes"], 3200)
@@ -223,8 +327,22 @@ print(sprintf('%J\\n', {{ st, t1, t2, t3 }}));
 
             self.assertEqual(out["t1"]["action"], "route_via_target")
             self.assertEqual(out["t1"]["target"], "fm350")
+            self.assertEqual(out["t1_ip"]["action"], "route_via_target")
+            self.assertEqual(out["t1_ip"]["target"], "fm350")
             self.assertEqual(out["t2"]["action"], "drop_strict")
             self.assertFalse(out["t3"]["matched"])
+            self.assertFalse(out["sg_bad"]["ok"])
+            self.assertTrue(out["sg_ok"]["ok"])
+            self.assertFalse(out["sr_bad_neg"]["ok"])
+            self.assertEqual(out["sr_bad_neg"]["error"], "negated_mixed_types_unsupported")
+            self.assertFalse(out["sr_bad_fam"]["ok"])
+            self.assertEqual(out["sr_bad_fam"]["error"], "family_mismatch")
+            self.assertTrue(out["sr_v6"]["ok"])
+            self.assertTrue(out["sr_mac"]["ok"])
+            self.assertEqual(out["t_v6_hit"]["target"], "wan")
+            self.assertEqual(out["t_v6_hit"]["family"], "ipv6")
+            self.assertFalse(out["t_v6_miss"]["matched"])
+            self.assertEqual(out["t_mac"]["target"], "fm350")
 
     @unittest.skipUnless(NODE, "node runtime required")
     def test_sankey_layout_and_xss_in_node(self):

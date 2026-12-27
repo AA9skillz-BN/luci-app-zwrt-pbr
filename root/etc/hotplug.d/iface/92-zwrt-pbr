@@ -1,9 +1,20 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Re-apply ZWRT PBR routing tables when any non-LAN uplink changes state
+# Re-apply ZWRT PBR routing tables when any non-LAN uplink changes state (debounced + serialized in zwrt-pbr).
 
-[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifdown" ] || [ "$ACTION" = "ifupdate" ] || exit 0
-[ "$INTERFACE" = "loopback" ] || [ "$INTERFACE" = "lan" ] && exit 0
+[ "${ACTION:-}" = "ifup" ] || [ "${ACTION:-}" = "ifdown" ] || [ "${ACTION:-}" = "ifupdate" ] || exit 0
+[ "${INTERFACE:-}" = "loopback" ] || [ "${INTERFACE:-}" = "lan" ] && exit 0
 [ -x /usr/sbin/zwrt-pbr ] || exit 0
 
-/usr/sbin/zwrt-pbr apply >/dev/null 2>&1 &
+STAMP="/tmp/zwrt-pbr-hotplug.ts"
+NOW="$(date +%s 2>/dev/null || echo 0)"
+LAST="$(cat "$STAMP" 2>/dev/null || echo 0)"
+if [ "$NOW" -gt 0 ] && [ $((NOW - LAST)) -lt 2 ]; then
+	exit 0
+fi
+printf '%s\n' "$NOW" > "$STAMP"
+
+(
+	sleep 1
+	/usr/sbin/zwrt-pbr apply >/dev/null 2>&1
+) 9>&- &
