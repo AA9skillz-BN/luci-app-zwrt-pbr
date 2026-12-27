@@ -562,6 +562,7 @@ return view.extend({
 		var enCb = E('input', { 'type': 'checkbox', 'checked': state.global && state.global.enabled ? 'checked' : null });
 		var flCb = E('input', { 'type': 'checkbox', 'checked': !(state.global && state.global.auto_flush_accel === false) ? 'checked' : null });
 		var curSrcIf = (state.global && state.global.src_ifaces) || 'br-lan';
+		var prevSrcIf = curSrcIf;
 		var srcIfOpts = [
 			E('option', { 'value': 'br-lan', 'selected': curSrcIf === 'br-lan' ? 'selected' : null }, '入站：仅 br-lan'),
 			E('option', { 'value': 'auto', 'selected': (curSrcIf === 'auto' || curSrcIf === '*') ? 'selected' : null }, '入站：自动全内网/VLAN/VPN (auto)')
@@ -569,17 +570,50 @@ return view.extend({
 		if (curSrcIf !== 'br-lan' && curSrcIf !== 'auto' && curSrcIf !== '*') {
 			srcIfOpts.push(E('option', { 'value': curSrcIf, 'selected': 'selected' }, '入站：' + curSrcIf));
 		}
+		srcIfOpts.push(E('option', { 'value': '__custom__' }, '自定义入站接口…'));
 		var srcIfSel = E('select', { 'class': 'cbi-input-select', 'aria-label': '策略路由入站接口范围' }, srcIfOpts);
-		function saveGlob() {
-			callSaveGlobal(!!enCb.checked, !!flCb.checked, (state.global && state.global.default_on_fail) || 'fallback', srcIfSel.value || 'br-lan').then(function() {
+		function saveGlob(overrideSrcIf) {
+			var targetSrcIf = overrideSrcIf || srcIfSel.value || 'br-lan';
+			callSaveGlobal(!!enCb.checked, !!flCb.checked, (state.global && state.global.default_on_fail) || 'fallback', targetSrcIf).then(function(res) {
+				if (res && res.ok === false) {
+					if (window.zwToast) window.zwToast('保存失败：' + (res.error || '参数无效'), 'error');
+					srcIfSel.value = prevSrcIf;
+					return;
+				}
+				prevSrcIf = targetSrcIf;
 				clearTrace();
 				if (window.zwToast) window.zwToast(enCb.checked ? '策略路由引擎已启用' : '策略路由引擎已停用', 'ok');
 				reload();
 			});
 		}
-		enCb.addEventListener('change', saveGlob);
-		flCb.addEventListener('change', saveGlob);
-		srcIfSel.addEventListener('change', saveGlob);
+		enCb.addEventListener('change', function() { saveGlob(); });
+		flCb.addEventListener('change', function() { saveGlob(); });
+		srcIfSel.addEventListener('change', function() {
+			if (srcIfSel.value !== '__custom__') {
+				saveGlob(srcIfSel.value);
+				return;
+			}
+			var cInp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': (prevSrcIf === 'auto' || prevSrcIf === '*') ? 'br-lan, br-guest' : prevSrcIf, 'placeholder': '逗号分隔接口名，如 br-lan, br-guest, wg0' });
+			ui.showModal('自定义入站接口', [
+				E('div', { 'class': 'zp-form' }, [
+					E('div', { 'class': 'zp-field' }, [ E('label', {}, '生效的入站网络接口（逗号分隔）'), cInp ])
+				]),
+				E('div', { 'class': 'right', 'style': 'margin-top:12px' }, [
+					E('button', { 'type': 'button', 'class': 'btn', 'click': function() { srcIfSel.value = prevSrcIf; ui.hideModal(); } }, '取消'),
+					' ',
+					E('button', {
+						'type': 'button',
+						'class': 'btn cbi-button-apply',
+						'click': function() {
+							var val = (cInp.value || '').trim();
+							if (!val) return;
+							ui.hideModal();
+							saveGlob(val);
+						}
+					}, '保存')
+				])
+			]);
+		});
 
 		var header = E('header', { 'class': 'zp-hero' }, [
 			E('div', {}, [

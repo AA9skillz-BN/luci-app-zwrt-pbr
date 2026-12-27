@@ -350,7 +350,9 @@ flush_accel() {
 }
 
 clear_ip_rules() {
-	[ -z "$SR" ] || return 0
+	if [ -n "$SR" ] && [ "${ZWRT_PBR_ALLOW_MOCK_IP:-0}" != "1" ]; then
+		return 0
+	fi
 	command -v ip >/dev/null 2>&1 || return 0
 	local pref tid
 	for pref in $(ip -4 rule show | awk -F: '$1+0 >= 20100 && $1+0 <= 20199 {print $1}'); do
@@ -471,30 +473,44 @@ apply_pbr() {
 			restore_rules="${restore_rules}		${in_cond} ct state established,related ct mark & ${MARK_MASK} == ${mark_hex} meta mark set meta mark & ${MARK_INV} | ${mark_hex} return
 "
 		fi
-		if [ "$up" = "1" ] && [ -n "$dev" ] && [ -z "$SR" ] && command -v ip >/dev/null 2>&1; then
-			# IPv4 custom table (when IPv4 present or pure IPv4 uplink)
-			if [ -n "$ip4" ] || [ -n "$gw4" ] || [ -z "$ip6" ]; then
-				ip -4 route show | awk '$1 != "default" && $1 != "unreachable" && $1 != "blackhole" && $1 != "prohibit"' | while IFS= read -r rline; do
-					[ -n "$rline" ] && ip -4 route replace $rline table "$tid" 2>/dev/null || true
+		local can_ip=0
+		if [ -z "$SR" ] || [ "${ZWRT_PBR_ALLOW_MOCK_IP:-0}" = "1" ]; then
+			command -v ip >/dev/null 2>&1 && can_ip=1
+		fi
+		if [ "$up" = "1" ] && [ -n "$dev" ] && [ "$can_ip" = "1" ]; then
+			# IPv4 custom table (when IPv4 present, or neither IPv6 address nor IPv6 gateway is present)
+			if [ -n "$ip4" ] || [ -n "$gw4" ] || { [ -z "$ip6" ] && [ -z "$gw6" ]; }; then
+				ip -4 route show | awk '
+				/^[ \t]/ { next }
+				$1 != "default" && $1 != "unreachable" && $1 != "blackhole" && $1 != "prohibit" && $1 != "multicast" && $1 != "anycast" && $1 != "local" && $1 != "broadcast" {
+					gsub(/[ \t]+expires[ \t]+[0-9]+sec/, "")
+					print
+				}' | while IFS= read -r rline; do
+					[ -n "$rline" ] && { ip -4 route replace $rline table "$tid" 2>/dev/null || log "v4 route copy skipped: $rline"; }
 				done
 				if [ -n "$gw4" ]; then
-					ip -4 route replace default via "$gw4" dev "$dev" table "$tid" 2>/dev/null || true
+					ip -4 route replace default via "$gw4" dev "$dev" table "$tid" 2>/dev/null || log "v4 default via $gw4 failed"
 				else
-					ip -4 route replace default dev "$dev" table "$tid" 2>/dev/null || true
+					ip -4 route replace default dev "$dev" table "$tid" 2>/dev/null || log "v4 default dev $dev failed"
 				fi
-				ip -4 rule add fwmark "${mark_hex}/${MARK_MASK}" lookup "$tid" pref "$pref" 2>/dev/null || true
+				ip -4 rule add fwmark "${mark_hex}/${MARK_MASK}" lookup "$tid" pref "$pref" 2>/dev/null || log "v4 ip rule pref $pref failed"
 			fi
 			# IPv6 custom table (when IPv6 address or gateway present)
 			if [ -n "$ip6" ] || [ -n "$gw6" ]; then
-				ip -6 route show | awk '$1 != "default" && $1 != "unreachable" && $1 != "blackhole" && $1 != "prohibit"' | while IFS= read -r r6line; do
-					[ -n "$r6line" ] && ip -6 route replace $r6line table "$tid" 2>/dev/null || true
+				ip -6 route show | awk '
+				/^[ \t]/ { next }
+				$1 != "default" && $1 != "unreachable" && $1 != "blackhole" && $1 != "prohibit" && $1 != "multicast" && $1 != "anycast" && $1 != "local" && $1 != "broadcast" {
+					gsub(/[ \t]+expires[ \t]+[0-9]+sec/, "")
+					print
+				}' | while IFS= read -r r6line; do
+					[ -n "$r6line" ] && { ip -6 route replace $r6line table "$tid" 2>/dev/null || log "v6 route copy skipped: $r6line"; }
 				done
 				if [ -n "$gw6" ]; then
-					ip -6 route replace default via "$gw6" dev "$dev" table "$tid" 2>/dev/null || true
+					ip -6 route replace default via "$gw6" dev "$dev" table "$tid" 2>/dev/null || log "v6 default via $gw6 failed"
 				else
-					ip -6 route replace default dev "$dev" table "$tid" 2>/dev/null || true
+					ip -6 route replace default dev "$dev" table "$tid" 2>/dev/null || log "v6 default dev $dev failed"
 				fi
-				ip -6 rule add fwmark "${mark_hex}/${MARK_MASK}" lookup "$tid" pref "$pref" 2>/dev/null || true
+				ip -6 rule add fwmark "${mark_hex}/${MARK_MASK}" lookup "$tid" pref "$pref" 2>/dev/null || log "v6 ip rule pref $pref failed"
 			fi
 		fi
 		pref=$(( pref + 1 ))
@@ -608,9 +624,13 @@ EOF_D2
 
 		local c_dv4="" c_dv6=""
 		[ -n "$d_v4" ] && c_dv4="${c_dv4} ip daddr ${d_op}{ ${d_v4} }"
-		[ "$use_dom" = "1" ] && c_dv4="${c_dv4} ip daddr @dom_${safe_sec}"
+		if [ "$use_dom" = "1" ] && { [ -z "$d_v6" ] || [ -n "$d_v4" ]; }; then
+			c_dv4="${c_dv4} ip daddr @dom_${safe_sec}"
+		fi
 		[ -n "$d_v6" ] && c_dv6="${c_dv6} ip6 daddr ${d_op}{ ${d_v6} }"
-		[ "$use_dom" = "1" ] && c_dv6="${c_dv6} ip6 daddr @dom6_${safe_sec}"
+		if [ "$use_dom" = "1" ] && { [ -z "$d_v4" ] || [ -n "$d_v6" ]; }; then
+			c_dv6="${c_dv6} ip6 daddr @dom6_${safe_sec}"
+		fi
 
 		# 1. Source MAC rules
 		if [ -n "$s_mac" ]; then

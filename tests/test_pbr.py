@@ -37,6 +37,7 @@ class ZwrtPbrTests(unittest.TestCase):
         uc = (ROOT / "root/usr/share/rpcd/ucode/zwrt-pbr.uc").read_text(encoding="utf-8")
         self.assertNotIn("(?:", uc)
         self.assertNotIn("/\\x00/", uc)
+        self.assertNotRegex(uc, r"/[^/\n]*(\+\?|\*\?|\?\?)[^/\n]*/", "ucode uses POSIX ERE; lazy quantifiers fail")
         self.assertIn("version: '1.2.0'", uc)
         self.assertIn("readNftCounters", uc)
         self.assertIn("hits_packets", uc)
@@ -46,7 +47,7 @@ class ZwrtPbrTests(unittest.TestCase):
         self.assertIn("pk == pk", uc, "must guard NaN counter values in ucode")
 
         ov_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-pbr/overview.js").read_text(encoding="utf-8")
-        for tok in ("?v=1.2.0", "computeSankeyLayout", "zp-sankey-card", "清除追踪高亮", 'overflow="hidden"', "src_ifaces"):
+        for tok in ("?v=1.2.0", "computeSankeyLayout", "zp-sankey-card", "清除追踪高亮", 'overflow="hidden"', "src_ifaces", "__custom__", "自定义入站接口"):
             self.assertIn(tok, ov_js)
         self.assertIn("clearTrace()", ov_js, "rule/global mutations must clear stale lastTrace")
 
@@ -55,6 +56,9 @@ class ZwrtPbrTests(unittest.TestCase):
         self.assertIn("0xff0fffff", pbr_sh)
         self.assertIn("flock", pbr_sh)
         self.assertIn("9>&-", pbr_sh)
+
+        hp_sh = (ROOT / "root/etc/hotplug.d/iface/92-zwrt-pbr").read_text(encoding="utf-8")
+        self.assertIn("-ge", hp_sh, "92-zwrt-pbr must guard backward clock jump (now >= last)")
 
         if NODE:
             js = subprocess.run(
@@ -216,6 +220,46 @@ class ZwrtPbrTests(unittest.TestCase):
             self.assertEqual(by_if["wan"][6], "0x00100000")
             self.assertEqual(by_if["wan"][7], "fe80::1")
             self.assertEqual(by_if["wan"][8], "240e:390::2")
+
+            # 3. Important #9: IPv4-only dst_addr + domains must NOT emit unconstrained IPv6 domain rule
+            (sr / "tmp/mock-dnsmasq-ver").write_text("Dnsmasq version 2.90\nCompile time options: IPv6 nftset\n", encoding="utf-8")
+            (sr / "tmp/mock-uplinks").write_text(
+                "wan\t1\teth1\t\t\t101\t0x00100000\tfe80::1\t\n",
+                encoding="utf-8",
+            )
+            (sr / "etc/config/zwrt_pbr").write_text(
+                "config global 'main'\n\toption enabled '1'\n\toption auto_flush_accel '0'\n\toption src_ifaces 'br-lan'\n"
+                "config rule 'r_v4dom'\n\toption enabled '1'\n\toption priority '10'\n\toption target 'wan'\n"
+                "\toption on_fail 'fallback'\n\toption proto 'any'\n\toption dst_addr '1.1.1.1'\n\toption domains 'example.com'\n",
+                encoding="utf-8",
+            )
+            # Important #10 & #11: mock ip binary verifies gw6-only uplink adds ONLY ip -6 (not bogus ip -4) and sanitizes expires/nexthop
+            ip_log = sr / "ip.log"
+            ip_mock = mock_bin / "ip"
+            ip_mock.write_text(
+                f"#!/bin/sh\n"
+                f"echo \"$*\" >> '{ip_log}'\n"
+                f"if [ \"$1\" = \"-6\" ] && [ \"$2\" = \"route\" ] && [ \"$3\" = \"show\" ]; then\n"
+                f"  printf '240e:390::/64 dev br-lan proto ra metric 256 expires 1234sec\\n'\n"
+                f"  printf '\\tnexthop via fe80::2 dev eth1 weight 1\\n'\n"
+                f"fi\n",
+                encoding="utf-8",
+            )
+            os.chmod(ip_mock, 0o755)
+            ip_env = dict(os.environ, ZWRT_PBR_SYSROOT=str(sr), ZWRT_PBR_ALLOW_MOCK_IP="1", PATH=f"{mock_bin}:{os.environ.get('PATH', '')}")
+            r_ip = subprocess.run(["sh", str(ROOT / "root/usr/sbin/zwrt-pbr"), "apply"], env=ip_env, capture_output=True, text=True)
+            self.assertEqual(r_ip.returncode, 0, r_ip.stderr + r_ip.stdout)
+            nft_v4d = (sr / "tmp/zwrt-pbr.nft").read_text(encoding="utf-8")
+            self.assertIn("ip daddr { 1.1.1.1 } ip daddr @dom_r_v4dom", nft_v4d)
+            self.assertNotIn("ip6 daddr @dom6_r_v4dom", nft_v4d, "IPv4-scoped dst_addr+domains must not emit unconstrained IPv6 domain rule")
+            ip_calls = ip_log.read_text(encoding="utf-8")
+            self.assertNotIn("-4 route replace default", ip_calls, "gw6-only uplink must not add bogus IPv4 default route")
+            self.assertNotIn("-4 rule add", ip_calls, "gw6-only uplink must not add bogus IPv4 rule")
+            self.assertIn("-6 route replace default via fe80::1 dev eth1 table 101", ip_calls)
+            self.assertIn("-6 rule add fwmark 0x00100000/0x00f00000 lookup 101", ip_calls)
+            self.assertIn("-6 route replace 240e:390::/64 dev br-lan proto ra metric 256 table 101", ip_calls)
+            self.assertNotIn("expires", ip_calls, "dynamic SLAAC expires token must be stripped before route replace")
+            self.assertNotIn("nexthop", ip_calls, "indented multipath continuation lines must be skipped")
 
     @unittest.skipUnless(UCODE, "ucode runtime required")
     def test_ucode_rpcd_state_save_and_trace_engine(self):
